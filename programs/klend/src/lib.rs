@@ -1055,6 +1055,12 @@ pub enum LendingError {
     ObligationOrderOpportunityTypeMismatch,
     #[msg("Obligation has active obligation orders")]
     ObligationHasActiveObligationOrders,
+    #[msg("Refinance must improve the accepted fixed rate in this auction")]
+    RolloverAuctionRateNotImproved,
+    #[msg("Borrow schedules cannot be combined")]
+    RolloverAuctionScheduleMismatch,
+    #[msg("Auction reserve terms are locked while debt is outstanding")]
+    RolloverAuctionTermsLocked,
 }
 
 pub type LendingResult<T = ()> = std::result::Result<T, LendingError>;

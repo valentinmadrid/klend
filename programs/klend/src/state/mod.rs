@@ -268,6 +268,7 @@ pub enum UpdateLendingMarketMode {
     UpdateReserveRewardsMaxAprBps = 45,
     UpdateDisableNonceBlock = 46,
     UpdateMinObligationOrderExecutionValue = 47,
+    UpdateFixedTermRolloverAuctionEnabled = 48,
 }
 
 #[cfg(feature = "serde")]

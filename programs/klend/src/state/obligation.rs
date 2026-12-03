@@ -869,7 +869,8 @@ pub struct ObligationLiquidity {
 
     pub borrowed_amount_at_expiration: u64,
 
-    pub padding2: [u64; 4],
+    pub rollover_term_start_timestamp: u64,
+    pub padding2: [u64; 3],
 }
 
 impl ObligationLiquidity {
@@ -885,6 +886,7 @@ impl ObligationLiquidity {
             borrowed_amount_outside_elevation_groups: 0,
             fixed_term_borrow_rollover_config: FixedTermBorrowRolloverConfig::default(),
             borrowed_amount_at_expiration: 0,
+            rollover_term_start_timestamp: 0,
             padding2: default_array(),
         }
     }
@@ -1039,7 +1041,15 @@ impl ObligationLiquidity {
             );
             return None;
         }
-        Some(self.last_borrowed_at_timestamp + debt_term_seconds)
+        self.debt_term_start_timestamp().checked_add(debt_term_seconds)
+    }
+
+    fn debt_term_start_timestamp(&self) -> u64 {
+        if self.rollover_term_start_timestamp != 0 {
+            self.rollover_term_start_timestamp
+        } else {
+            self.last_borrowed_at_timestamp
+        }
     }
 
 
@@ -1090,13 +1100,13 @@ impl ObligationLiquidity {
             return Ok(Fraction::ZERO);
         }
 
-        let seconds_since_last_borrowed =
-            current_timestamp.saturating_sub(self.last_borrowed_at_timestamp);
-        if seconds_since_last_borrowed >= debt_term_seconds {
+        let seconds_since_debt_term_start =
+            current_timestamp.saturating_sub(self.debt_term_start_timestamp());
+        if seconds_since_debt_term_start >= debt_term_seconds {
             return Ok(Fraction::ZERO);
         }
 
-        let remaining_secs = debt_term_seconds - seconds_since_last_borrowed;
+        let remaining_secs = debt_term_seconds - seconds_since_debt_term_start;
         let remaining_interest_rate = self.calculate_interest_for_period(
             Fraction::ONE,
             Fraction::from_num(remaining_secs),

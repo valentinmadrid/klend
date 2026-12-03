@@ -306,13 +306,22 @@ pub struct LendingMarket {
    
    
     pub min_obligation_order_execution_value: u64,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            alias = "fixed_term_rollover_auction_enabled",
+            deserialize_with = "deserialize_auction_state"
+        )
+    )]
+    pub fixed_term_rollover_auction_state: u64,
 
     #[cfg_attr(
         feature = "serde",
         serde(skip_deserializing, skip_serializing, default = "default_array")
     )]
     #[derivative(Debug = "ignore")]
-    pub padding1: [u64; 152],
+    pub padding1: [u64; 151],
 }
 
 impl Default for LendingMarket {
@@ -368,6 +377,7 @@ impl Default for LendingMarket {
             permissioning_authority: Pubkey::default(),
             permissioned_ops: 0,
             min_obligation_order_execution_value: MIN_OBLIGATION_ORDER_EXECUTION_VALUE,
+            fixed_term_rollover_auction_state: 0,
             reserve_rewards_max_apr_bps: 0,
             padding1: default_array(),
         }
@@ -470,6 +480,10 @@ impl LendingMarket {
         self.obligation_borrow_migration_to_fixed_execution_enabled != false as u8
     }
 
+    pub fn is_fixed_term_rollover_auction_enabled(&self) -> bool {
+        self.fixed_term_rollover_auction_state == 1
+    }
+
     pub fn is_withdraw_ticket_cancellation_enabled(&self) -> bool {
         self.withdraw_ticket_cancellation_enabled != false as u8
     }
@@ -487,7 +501,9 @@ impl LendingMarket {
                 )
             }
             RolloverMode::FromFixedToOpenTerm => {
-                if self.open_term_rollover_window_duration_seconds == 0 {
+                if self.is_fixed_term_rollover_auction_enabled()
+                    || self.open_term_rollover_window_duration_seconds == 0
+                {
                     return err!(LendingError::BorrowRolloverExecutionDisabled);
                 }
                 AllowedRolloverTime::BeforeDebtExpiration(
@@ -633,6 +649,22 @@ mod serde_values {
     };
 
     use crate::fraction::Fraction;
+
+    pub fn deserialize_auction_state<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<u64, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum State {
+            Boolean(bool),
+            Word(u64),
+        }
+        match State::deserialize(deserializer)? {
+            State::Boolean(enabled) => Ok(u64::from(enabled)),
+            State::Word(value @ 0..=2) => Ok(value),
+            State::Word(_) => Err(de::Error::custom("expected auction state 0, 1, or 2")),
+        }
+    }
 
     pub fn serialize_min_net_value<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
     where

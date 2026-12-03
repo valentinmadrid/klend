@@ -266,6 +266,11 @@ where
             return err!(LendingError::DebtReachedReserveDebtTerm);
         }
 
+        require!(
+            obligation_liquidity.rollover_term_start_timestamp == 0
+                || obligation_liquidity.rollover_term_start_timestamp == current_timestamp,
+            LendingError::RolloverAuctionScheduleMismatch
+        );
         obligation_liquidity.borrow(borrow_amount_f, current_timestamp);
 
         borrow_index
@@ -990,7 +995,7 @@ pub fn rollover_borrow_into_same_reserve(
 ) -> Result<()> {
    
     let (borrow, borrow_index) = obligation.find_liquidity_in_borrows(reserve_address)?;
-    check_rollover_possible(
+    let auction_start = check_rollover_possible(
         market,
         reserve_address,
         reserve,
@@ -1007,6 +1012,7 @@ pub fn rollover_borrow_into_same_reserve(
 
    
     let borrow = obligation.get_active_borrow_mut(borrow_index)?;
+    borrow.rollover_term_start_timestamp = auction_start;
     borrow.last_borrowed_at_timestamp = u64::try_from(clock.unix_timestamp).unwrap();
     borrow.borrowed_amount_at_expiration = 0;
 
@@ -1044,7 +1050,7 @@ pub fn rollover_borrow_into_different_reserve(
    
     let (source_borrow, source_borrow_index) =
         obligation.find_liquidity_in_borrows(source_reserve_address)?;
-    check_rollover_possible(
+    let auction_start = check_rollover_possible(
         market,
         source_reserve_address,
         source_reserve,
@@ -1139,6 +1145,7 @@ pub fn rollover_borrow_into_different_reserve(
         BigFraction::from(target_reserve.liquidity.cumulative_borrow_rate_bsf),
     )?;
     target_borrow.borrow(borrowed_amount, timestamp);
+    target_borrow.rollover_term_start_timestamp = auction_start;
     target_borrow.borrowed_amount_at_expiration = 0;
     target_borrow.fixed_term_borrow_rollover_config = preserved_rollover_config;
 
@@ -1194,8 +1201,7 @@ fn check_rollover_possible(
     obligation: &Obligation,
     source_borrow: &ObligationLiquidity,
     clock: &Clock,
-) -> Result<()> {
-   
+) -> Result<u64> {
     if obligation.elevation_group != ELEVATION_GROUP_NONE {
        
        
@@ -1207,7 +1213,7 @@ fn check_rollover_possible(
         return err!(LendingError::RolloverNotSupportedInElevationGroup);
     }
 
-   
+    let now = u64::try_from(clock.unix_timestamp).map_err(|_| LendingError::InvalidConfig)?;
     check_repay_possible(source_reserve, obligation, clock)?;
     check_borrow_possible(market, target_reserve, obligation, clock)?;
 
@@ -1227,29 +1233,46 @@ fn check_rollover_possible(
         .resolve_rollover_mode(
             &source_reserve.config,
             &target_reserve.config,
-            u64::try_from(clock.unix_timestamp).unwrap(),
+            now,
         )?;
 
-   
-    match market.resolve_allowed_rollover_time(rollover_mode)? {
-        AllowedRolloverTime::Always => {
-           
+    let fixed_target = rollover_mode == RolloverMode::FromFixedToFixedTerm;
+    let rebid = now < source_borrow.rollover_term_start_timestamp;
+    let accepts_new_bids = fixed_target && market.is_fixed_term_rollover_auction_enabled();
+    let auction_start = if rebid || accepts_new_bids {
+        require!(fixed_target, LendingError::BorrowRolloverExecutionDisabled);
+        auction_term_start(
+            source_borrow,
+            &source_reserve.config,
+            &target_reserve.config,
+            market.fixed_term_rollover_window_duration_seconds,
+            now,
+        )?
+    } else {
+        if source_borrow.rollover_term_start_timestamp != 0 {
+            require!(
+                source_borrow
+                    .get_secs_since_reserve_debt_term_end(&source_reserve.config, now)
+                    .is_some(),
+                LendingError::ObligationBorrowOutsideRolloverWindow
+            );
         }
-        AllowedRolloverTime::BeforeDebtExpiration(market_window_seconds) => {
-           
-            let window_seconds = if rollover_mode == RolloverMode::FromFixedToFixedTerm {
+        if let AllowedRolloverTime::BeforeDebtExpiration(market_window) =
+            market.resolve_allowed_rollover_time(rollover_mode)?
+        {
+            let window = if fixed_target {
                 source_borrow
                     .fixed_term_borrow_rollover_config
                     .get_fixed_term_rollover_window_duration_seconds()
-                    .unwrap_or(market_window_seconds)
+                    .unwrap_or(market_window)
             } else {
-                market_window_seconds
+                market_window
             };
-            check_within_rollover_window(source_reserve, source_borrow, window_seconds, clock)?;
+            check_within_rollover_window(source_reserve, source_borrow, window, clock)?;
         }
-    }
+        0
+    };
 
-   
     if source_reserve_address != target_reserve_address {
         if let Ok((existing_target_borrow, _)) =
             obligation.find_liquidity_in_borrows(target_reserve_address)
@@ -1259,18 +1282,84 @@ fn check_rollover_possible(
                 existing_target_borrow,
                 source_reserve,
                 target_reserve,
+                auction_start,
+                now,
             )?;
         }
     }
 
-   
-   
-   
-
-    Ok(())
+    Ok(auction_start)
 }
 
+fn auction_term_start(
+    borrow: &ObligationLiquidity,
+    source: &ReserveConfig,
+    target: &ReserveConfig,
+    window: u64,
+    now: u64,
+) -> Result<u64> {
+    let term = source
+        .get_debt_term_seconds()
+        .ok_or(LendingError::InvalidConfig)?;
+    require!(
+        term <= MAX_DEBT_TERM_SECONDS
+            && target.get_debt_term_seconds() == Some(term)
+            && target.interest_rate_basis == source.interest_rate_basis
+            && target.early_repay_remaining_interest_pct
+                <= source.early_repay_remaining_interest_pct,
+        LendingError::ObligationBorrowRolloverTargetReserveMismatch
+    );
+    let target_rate = auction_rate_bps(target)?;
+    require!(
+        target_rate <= borrow.fixed_term_borrow_rollover_config.max_borrow_rate_bps,
+        LendingError::DebtReserveMaxBorrowRateExceeded
+    );
 
+    require!(now != 0, LendingError::ObligationBorrowOutsideRolloverWindow);
+    let start = if now < borrow.rollover_term_start_timestamp {
+        require!(
+            target_rate < auction_rate_bps(source)?,
+            LendingError::RolloverAuctionRateNotImproved
+        );
+        borrow.rollover_term_start_timestamp
+    } else {
+        require!(window != 0, LendingError::BorrowRolloverExecutionDisabled);
+        let window = borrow
+            .fixed_term_borrow_rollover_config
+            .get_fixed_term_rollover_window_duration_seconds()
+            .unwrap_or(window);
+        let expiry = borrow
+            .get_debt_term_end_timestamp(source)
+            .ok_or(LendingError::ObligationBorrowRolloverNotApplicable)?;
+        require!(
+            now < expiry && expiry - now <= window.min(term),
+            LendingError::ObligationBorrowOutsideRolloverWindow
+        );
+        expiry
+    };
+    let maturity = start
+        .checked_add(term)
+        .filter(|end| u32::try_from(*end).is_ok())
+        .ok_or(LendingError::MathOverflow)?;
+    require!(
+        target
+            .get_debt_maturity_timestamp()
+            .map_or(true, |end| end >= maturity),
+        LendingError::DebtReserveMinDebtTermInsufficient
+    );
+    Ok(start)
+}
+
+fn auction_rate_bps(config: &ReserveConfig) -> Result<u32> {
+    let points = &config.borrow_rate_curve.points;
+    let rate = points[0].borrow_rate_bps;
+    require!(
+        points.iter().all(|p| p.borrow_rate_bps == rate),
+        LendingError::ObligationBorrowRolloverTargetReserveMismatch
+    );
+    rate.checked_add(u32::from(config.host_fixed_interest_rate_bps))
+        .ok_or_else(|| error!(LendingError::MathOverflow))
+}
 
 fn preserves_rollover_config(
     source_borrow: &ObligationLiquidity,
@@ -1296,6 +1385,8 @@ pub(crate) fn check_rollover_into_existing_slot_possible(
     target_borrow: &ObligationLiquidity,
     source_reserve: &Reserve,
     target_reserve: &Reserve,
+    auction_start: u64,
+    now: u64,
 ) -> Result<()> {
    
     if source_borrow.fixed_term_borrow_rollover_config
@@ -1305,7 +1396,24 @@ pub(crate) fn check_rollover_into_existing_slot_possible(
         return err!(LendingError::ObligationBorrowRolloverConfigMismatch);
     }
 
-   
+    if auction_start != 0 {
+        require_eq!(
+            target_borrow.rollover_term_start_timestamp,
+            auction_start,
+            LendingError::RolloverAuctionScheduleMismatch
+        );
+        return Ok(());
+    }
+
+    if target_borrow.rollover_term_start_timestamp != 0 {
+        require!(
+            target_borrow
+                .get_secs_since_reserve_debt_term_end(&target_reserve.config, now)
+                .is_some(),
+            LendingError::RolloverAuctionScheduleMismatch
+        );
+    }
+
     match (
         source_borrow.get_debt_term_end_timestamp(&source_reserve.config),
         target_borrow.get_debt_term_end_timestamp(&target_reserve.config),

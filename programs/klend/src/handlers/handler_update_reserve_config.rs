@@ -61,7 +61,17 @@ pub fn process(
         market.reserve_rewards_max_apr_bps,
     )?;
 
+    let locked_terms = (market.fixed_term_rollover_auction_state != 0
+        && reserve.config.get_debt_term_seconds().is_some()
+        && reserve.liquidity.borrowed_amount_sf != 0)
+        .then(|| auction_terms(&reserve.config));
     lending_operations::update_reserve_config(reserve, mode, value, &clock)?;
+    if let Some(terms) = locked_terms {
+        require!(
+            terms == auction_terms(&reserve.config),
+            LendingError::RolloverAuctionTermsLocked
+        );
+    }
 
     if mode == UpdateConfigMode::UpdateReservePermissionedOps
         && reserve.config.permissioned_ops != 0
@@ -100,6 +110,17 @@ pub fn process(
     }
 
     Ok(())
+}
+
+fn auction_terms(config: &crate::ReserveConfig) -> impl PartialEq {
+    (
+        config.borrow_rate_curve,
+        config.host_fixed_interest_rate_bps,
+        config.interest_rate_basis,
+        config.debt_term_seconds,
+        config.debt_maturity_timestamp,
+        config.early_repay_remaining_interest_pct,
+    )
 }
 
 #[derive(Accounts)]

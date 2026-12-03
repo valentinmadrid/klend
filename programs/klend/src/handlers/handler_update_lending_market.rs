@@ -251,6 +251,16 @@ pub fn process(
                 .validating(validations::check_not_zero)
                 .set(&value)?;
         }
+        UpdateLendingMarketMode::UpdateFixedTermRolloverAuctionEnabled => {
+            validations::check_bool(&value[0])?;
+            let state: u64 = match (value[0], market.fixed_term_rollover_auction_state) {
+                (1, _) => 1,
+                (0, 0) => 0,
+                _ => 2,
+            };
+            config_items::for_named_field!(&mut market.fixed_term_rollover_auction_state)
+                .set(&state.to_le_bytes())?;
+        }
         UpdateLendingMarketMode::UpdateFixedTermRolloverWindowDurationSeconds => {
             config_items::for_named_field!(&mut market.fixed_term_rollover_window_duration_seconds)
                 .set(&value)?;
@@ -336,6 +346,17 @@ pub fn process(
                 .validating(validations::check_bool)
                 .set(&value)?;
         }
+    }
+
+    if matches!(
+        mode,
+        UpdateLendingMarketMode::UpdateFixedTermRolloverAuctionEnabled
+            | UpdateLendingMarketMode::UpdateOpenTermRolloverWindowDurationSeconds
+    ) && market.is_fixed_term_rollover_auction_enabled()
+        && market.open_term_rollover_window_duration_seconds != 0
+    {
+        xmsg!("Fixed-term rollover auctions require a zero open-term rollover window");
+        return err!(LendingError::InvalidConfig);
     }
 
     Ok(())

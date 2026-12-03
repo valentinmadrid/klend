@@ -3,19 +3,37 @@ use anchor_spl::token_interface::{Mint, TokenAccount};
 use solana_program::sysvar::{instructions::Instructions as SysInstructions, SysvarId};
 
 use crate::{
-    borrow_order_operations, utils::ctx_event_emitter, BorrowOrderConfig, LendingError,
-    LendingMarket, Obligation, Reserve,
+    borrow_order_operations, lending_market::lending_checks, utils::ctx_event_emitter,
+    BorrowOrderConfig, LendingError, LendingMarket, Obligation, Reserve,
 };
 
-pub fn process(
+
+
+pub fn process_v1(
     ctx: Context<SetBorrowOrder>,
+    order_config: BorrowOrderConfigArgs,
+    min_expected_current_remaining_debt_amount: u64,
+) -> Result<()> {
+    process_v2(
+        ctx,
+        0,
+        order_config,
+        min_expected_current_remaining_debt_amount,
+    )
+}
+
+pub fn process_v2(
+    ctx: Context<SetBorrowOrder>,
+    order_idx: u8,
     order_config: BorrowOrderConfigArgs,
     min_expected_current_remaining_debt_amount: u64,
 ) -> Result<()> {
     let order_config = order_config.with_accounts(ctx.accounts);
     let lending_market = &ctx.accounts.lending_market.load()?;
     let reserve = &ctx.accounts.reserve.load()?;
+    lending_checks::check_reserve_emergency_mode(reserve)?;
     let obligation = &mut ctx.accounts.obligation.load_mut()?;
+    let borrow_order = obligation.get_borrow_order_mut(usize::from(order_idx))?;
     let clock = Clock::get()?;
 
    
@@ -26,7 +44,7 @@ pub fn process(
    
 
     require_gte!(
-        obligation.borrow_order.remaining_debt_amount,
+        borrow_order.remaining_debt_amount,
         min_expected_current_remaining_debt_amount,
         LendingError::ExpectationNotMet,
     );
@@ -34,7 +52,7 @@ pub fn process(
     borrow_order_operations::set_borrow_order(
         lending_market,
         reserve,
-        &mut obligation.borrow_order,
+        borrow_order,
         order_config,
         &clock,
         ctx_event_emitter!(ctx),
@@ -54,7 +72,6 @@ pub struct SetBorrowOrder<'info> {
 
 
     pub lending_market: AccountLoader<'info, LendingMarket>,
-
 
 
 
@@ -99,6 +116,7 @@ pub struct BorrowOrderConfigArgs {
     pub max_borrow_rate_bps: u32,
     pub min_debt_term_seconds: u64,
     pub fillable_until_timestamp: u64,
+    pub enable_auto_rollover_on_filled_borrows: bool,
 }
 
 impl BorrowOrderConfigArgs {
@@ -113,6 +131,7 @@ impl BorrowOrderConfigArgs {
             max_borrow_rate_bps,
             min_debt_term_seconds,
             fillable_until_timestamp,
+            enable_auto_rollover_on_filled_borrows,
         } = self;
         Some(BorrowOrderConfig {
             debt_liquidity_mint: accounts.debt_liquidity_mint.key(),
@@ -121,6 +140,9 @@ impl BorrowOrderConfigArgs {
             max_borrow_rate_bps,
             min_debt_term_seconds,
             fillable_until_timestamp,
+            enable_auto_rollover_on_filled_borrows: u8::from(
+                enable_auto_rollover_on_filled_borrows,
+            ),
         })
     }
 }

@@ -70,6 +70,40 @@ pub struct CalculateRepayResult {
 }
 
 
+#[derive(Debug)]
+pub struct RepayObligationLiquidityResult {
+
+    pub repay_amount: u64,
+
+    pub early_repay_penalty: u64,
+}
+
+
+
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedTermRolloverResult {
+
+
+
+    pub repaid_amount: Fraction,
+
+
+
+
+
+
+
+
+
+    pub borrowed_amount: Fraction,
+
+
+    pub tokens_to_transfer_over: u64,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalculateLiquidationResult {
 
@@ -92,7 +126,6 @@ pub struct CalculateLiquidationResult {
 pub enum LiquidationReason {
 
 
-
     LtvExceeded,
 
 
@@ -102,17 +135,11 @@ pub enum LiquidationReason {
     MarketWideDeleveraging,
 
 
-
-
-
-
-    ObligationOrder(usize),
-
-
     ReserveDebtMaturityReached,
 
 
-    ObligationBorrowDebtTermReached,
+
+    ObligationBorrowDebtTermReached(u64),
 }
 
 
@@ -136,6 +163,21 @@ pub struct LiquidateObligationResult {
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepayAndWithdrawRedeemResult {
+
+    pub repay_amount: u64,
+
+    pub early_repay_penalty: u64,
+
+    pub withdraw_obligation_amount: u64,
+
+    pub withdraw_liquidity_amount: u64,
+
+    pub obligation_closed: bool,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiquidateAndRedeemResult {
 
@@ -143,9 +185,66 @@ pub struct LiquidateAndRedeemResult {
 
     pub withdraw_amount: u64,
 
+    pub redeem: PostLiquidateRedeemResult,
+
+    pub liquidation_reason: LiquidationReason,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteObligationOrderResult {
+    Deleverage(ExecuteDeleverageOrderResult),
+}
+
+impl ExecuteObligationOrderResult {
+
+    pub fn executor_given_liquidity(&self) -> u64 {
+        match self {
+            Self::Deleverage(result) => result.repay_amount + result.early_repay_penalty,
+        }
+    }
+
+
+    pub fn executor_received_liquidity(&self) -> u64 {
+        match self {
+            Self::Deleverage(result) => result.withdraw_liquidity_amount - result.protocol_fee,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecuteDeleverageOrderResult {
+
+    pub repay_amount: u64,
+
+    pub early_repay_penalty: u64,
+
+
     pub withdraw_collateral_amount: u64,
 
-    pub total_withdraw_liquidity_amount: Option<(u64, u64)>,
+    pub withdraw_liquidity_amount: u64,
+
+    pub protocol_fee: u64,
+
+    pub obligation_closed: bool,
+}
+
+
+
+
+
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PostLiquidateRedeemResult {
+
+    pub protocol_fee_collateral: u64,
+
+    pub liquidator_collateral: u64,
+
+    pub liquidator_redeemed_collateral: u64,
+
+    pub liquidator_redeemed_liquidity: u64,
 }
 
 pub struct LiquidationCheckInputs<'l> {
@@ -160,7 +259,6 @@ pub struct LiquidationCheckInputs<'l> {
 
 // ..
 pub struct LiquidationParams {
-    pub user_ltv: Fraction,
     pub liquidation_bonus_rate: Fraction,
     pub liquidation_reason: LiquidationReason,
 }
@@ -214,33 +312,13 @@ impl RedeemCollateralOptions {
     };
 
 
-
-    pub const FOR_PROTOCOL_ENFORCED_LIQUIDATION: Self = Self {
+    pub const FOR_LIQUIDATION: Self = Self {
         add_amount_to_withdrawal_caps: false,
         use_withdraw_queue: true,
     };
-
-
-
-    pub const FOR_USER_REQUESTED_LIQUIDATION: Self = Self {
-        add_amount_to_withdrawal_caps: true,
-        use_withdraw_queue: false,
-    };
-
-    pub fn resolve(liquidation_reason: LiquidationReason) -> Self {
-        match liquidation_reason {
-            LiquidationReason::LtvExceeded
-            | LiquidationReason::IndividualDeleveraging
-            | LiquidationReason::MarketWideDeleveraging
-            | LiquidationReason::ReserveDebtMaturityReached
-            | LiquidationReason::ObligationBorrowDebtTermReached => {
-                Self::FOR_PROTOCOL_ENFORCED_LIQUIDATION
-            }
-            LiquidationReason::ObligationOrder(_) => Self::FOR_USER_REQUESTED_LIQUIDATION,
-        }
-    }
 }
 
+#[derive(Debug)]
 pub struct TicketedWithdrawResult {
 
     pub collateral_amount_to_burn: u64,
@@ -255,11 +333,12 @@ pub enum LendingAction {
 }
 
 impl LendingAction {
-    pub fn subtractive_signed(net_subtracted: i64) -> Self {
-        if net_subtracted >= 0 {
-            Self::Subtractive(net_subtracted as u64)
+
+    pub fn net_of(added: u64, subtracted: u64) -> Self {
+        if added >= subtracted {
+            Self::Additive(added - subtracted)
         } else {
-            Self::Additive(net_subtracted.unsigned_abs())
+            Self::Subtractive(subtracted - added)
         }
     }
 }

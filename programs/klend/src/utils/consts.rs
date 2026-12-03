@@ -24,12 +24,23 @@ pub const SLOTS_PER_YEAR: u64 = SLOTS_PER_DAY * 365;
 pub const SECONDS_PER_MINUTE: u64 = 60;
 pub const SECONDS_PER_HOUR: u64 = SECONDS_PER_MINUTE * 60;
 pub const SECONDS_PER_DAY: u64 = SECONDS_PER_HOUR * 24;
+pub const SECONDS_PER_YEAR: u64 = SECONDS_PER_DAY * 365;
 
 
 pub const PROGRAM_VERSION: u8 = 1;
 
 
 pub const FULL_BPS: u16 = 10_000;
+
+
+
+
+pub const MAX_DELEVERAGING_BPS_PER_DAY: u64 = 10_000_000_000;
+
+
+
+
+pub const MAX_DEBT_TERM_SECONDS: u64 = 100 * SECONDS_PER_YEAR;
 
 
 
@@ -40,6 +51,11 @@ pub const UNINITIALIZED_VERSION: u8 = 0;
 
 pub const INITIAL_COLLATERAL_RATIO: u64 = 1;
 pub const INITIAL_COLLATERAL_RATE: CollateralExchangeRate = CollateralExchangeRate::ONE;
+
+
+
+
+pub const COLLATERAL_MINT_DECIMALS: u8 = 6;
 
 
 pub const LIQUIDATION_CLOSE_FACTOR: u8 = 20;
@@ -55,6 +71,10 @@ pub const MIN_WITHDRAW_QUEUED_LIQUIDITY_VALUE: u64 = 2;
 
 
 pub const MIN_BORROW_ORDER_FILL_VALUE: u64 = 2;
+
+
+
+pub const MIN_OBLIGATION_ORDER_EXECUTION_VALUE: u64 = 2;
 
 
 pub const NO_DELEVERAGING_MARKER: u8 = u8::MAX;
@@ -82,7 +102,7 @@ pub const NULL_PUBKEY: solana_program::pubkey::Pubkey =
 pub const LENDING_MARKET_SIZE: usize = 4656;
 pub const RESERVE_SIZE: usize = 8616;
 pub const OBLIGATION_SIZE: usize = 3336;
-pub const RESERVE_CONFIG_SIZE: usize = 936;
+pub const RESERVE_CONFIG_SIZE: usize = 952;
 pub const REFERRER_TOKEN_STATE_SIZE: usize = 352;
 pub const USER_METADATA_SIZE: usize = 1024;
 pub const REFERRER_STATE_SIZE: usize = 64;
@@ -264,3 +284,6 @@ impl CpiWhitelistedAccount {
 
 pub const RESTRICTED_PROGRAMS: [Pubkey; 1] =
     [pubkey!("jupr81YtYssSyPt8jbnGuiWon5f6x9TcDEFxYe3Bdzi")];
+
+pub const COMPUTE_BUDGET_PROGRAM_ID: Pubkey =
+    pubkey!("ComputeBudget111111111111111111111111111111");

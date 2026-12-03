@@ -7,15 +7,18 @@ use serde_values::*;
 
 #[cfg(feature = "serde")]
 use super::{serde_bool_u8, serde_string, serde_utf_string};
+#[cfg(feature = "serde")]
+use crate::utils::permissioning::bitflags_str;
 use crate::{
     utils::{
-        accounts::default_array, CLOSE_TO_INSOLVENCY_RISKY_LTV, DEFAULT_MIN_DEPOSIT_AMOUNT,
-        ELEVATION_GROUP_NONE, GLOBAL_ALLOWED_BORROW_VALUE, LENDING_MARKET_SIZE,
-        LIQUIDATION_CLOSE_FACTOR, LIQUIDATION_CLOSE_VALUE, MAX_LIQUIDATABLE_VALUE_AT_ONCE,
-        MIN_BORROW_ORDER_FILL_VALUE, MIN_NET_VALUE_IN_OBLIGATION,
+        accounts::default_array, permissioning::PermissionedOp, Fraction, FractionExtra,
+        CLOSE_TO_INSOLVENCY_RISKY_LTV, DEFAULT_MIN_DEPOSIT_AMOUNT, ELEVATION_GROUP_NONE,
+        GLOBAL_ALLOWED_BORROW_VALUE, LENDING_MARKET_SIZE, LIQUIDATION_CLOSE_FACTOR,
+        LIQUIDATION_CLOSE_VALUE, MAX_LIQUIDATABLE_VALUE_AT_ONCE, MIN_BORROW_ORDER_FILL_VALUE,
+        MIN_NET_VALUE_IN_OBLIGATION, MIN_OBLIGATION_ORDER_EXECUTION_VALUE,
         MIN_WITHDRAW_QUEUED_LIQUIDITY_VALUE, PROGRAM_VERSION,
     },
-    LendingError,
+    LendingError, RolloverMode,
 };
 
 static_assertions::const_assert_eq!(LENDING_MARKET_SIZE, std::mem::size_of::<LendingMarket>());
@@ -59,9 +62,12 @@ pub struct LendingMarket {
     pub borrow_disabled: u8,
 
 
-
-
-    pub price_refresh_trigger_to_max_age_pct: u8,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_deserializing, skip_serializing, default)
+    )]
+    #[derivative(Debug = "ignore")]
+    pub reserved2: [u8; 1],
 
 
     pub liquidation_max_debt_close_factor_pct: u8,
@@ -148,7 +154,6 @@ pub struct LendingMarket {
 
 
 
-
     #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
     pub price_triggered_liquidation_disabled: u8,
 
@@ -199,15 +204,40 @@ pub struct LendingMarket {
 
 
 
+
     #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
     pub obligation_borrow_rollover_configuration_enabled: u8,
 
-    #[cfg_attr(
-        feature = "serde",
-        serde(skip_deserializing, skip_serializing, default = "default_array")
-    )]
-    #[derivative(Debug = "ignore")]
-    pub padding2: [u8; 5],
+
+
+
+    #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
+    pub obligation_borrow_migration_to_fixed_execution_enabled: u8,
+
+
+
+    #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
+    pub withdraw_ticket_cancellation_enabled: u8,
+
+
+
+
+
+
+
+
+
+
+    #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
+    pub disable_nonce_block: u8,
+
+
+
+
+
+
+
+    pub reserve_rewards_max_apr_bps: u16,
 
 
 
@@ -216,30 +246,73 @@ pub struct LendingMarket {
    
     pub min_withdraw_queued_liquidity_value: u64,
 
+
+
+
+
+
+
+
+    pub fixed_term_rollover_window_duration_seconds: u64,
+
+
+
+
+
+
+
+
+
+    pub open_term_rollover_window_duration_seconds: u64,
+
+
+
+
+
+
+    pub min_partial_rollover_value: u64,
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    pub term_based_full_liquidation_duration_secs: u64,
+
+
+    #[cfg_attr(feature = "serde", serde(with = "serde_string", default))]
+    pub permissioning_authority: Pubkey,
+
+    #[cfg_attr(feature = "serde", serde(with = "bitflags_str", default))]
+    pub permissioned_ops: u64,
+
+
+
+
    
-
-
-
-
-
-
-    pub fixed_rollover_window_duration_seconds: u64,
-
-
-
-
-
-
-
-
-    pub variable_rollover_window_duration_seconds: u64,
+   
+    pub min_obligation_order_execution_value: u64,
 
     #[cfg_attr(
         feature = "serde",
         serde(skip_deserializing, skip_serializing, default = "default_array")
     )]
     #[derivative(Debug = "ignore")]
-    pub padding1: [u64; 160],
+    pub padding1: [u64; 152],
 }
 
 impl Default for LendingMarket {
@@ -263,7 +336,7 @@ impl Default for LendingMarket {
             reserved0: default_array(),
             reserved1: default_array(),
             referral_fee_bps: 0,
-            price_refresh_trigger_to_max_age_pct: 0,
+            reserved2: default_array(),
             elevation_groups: [ElevationGroup::default(); 32],
             min_value_skip_liquidation_ltv_checks: 0,
             min_value_skip_liquidation_bf_checks: 0,
@@ -282,12 +355,20 @@ impl Default for LendingMarket {
             proposer_authority: Pubkey::default(),
             withdraw_ticket_issuance_enabled: 0,
             withdraw_ticket_redemption_enabled: 0,
+            withdraw_ticket_cancellation_enabled: 0,
+            disable_nonce_block: 0,
             min_withdraw_queued_liquidity_value: MIN_WITHDRAW_QUEUED_LIQUIDITY_VALUE,
-            fixed_rollover_window_duration_seconds: 0,
-            variable_rollover_window_duration_seconds: 0,
+            fixed_term_rollover_window_duration_seconds: 0,
+            open_term_rollover_window_duration_seconds: 0,
             obligation_borrow_rollover_configuration_enabled: 0,
             min_borrow_order_fill_value: MIN_BORROW_ORDER_FILL_VALUE,
-            padding2: default_array(),
+            term_based_full_liquidation_duration_secs: 0,
+            obligation_borrow_migration_to_fixed_execution_enabled: 0,
+            min_partial_rollover_value: 0,
+            permissioning_authority: Pubkey::default(),
+            permissioned_ops: 0,
+            min_obligation_order_execution_value: MIN_OBLIGATION_ORDER_EXECUTION_VALUE,
+            reserve_rewards_max_apr_bps: 0,
             padding1: default_array(),
         }
     }
@@ -337,6 +418,10 @@ impl LendingMarket {
         self.borrow_disabled != false as u8
     }
 
+    pub fn is_nonce_block_disabled(&self) -> bool {
+        self.disable_nonce_block != false as u8
+    }
+
     pub fn is_price_triggered_liquidation_disabled(&self) -> bool {
         self.price_triggered_liquidation_disabled != false as u8
     }
@@ -377,9 +462,104 @@ impl LendingMarket {
         self.withdraw_ticket_redemption_enabled != false as u8
     }
 
+    pub fn is_obligation_borrow_rollover_configuration_enabled(&self) -> bool {
+        self.obligation_borrow_rollover_configuration_enabled != false as u8
+    }
+
+    pub fn is_obligation_borrow_migration_to_fixed_execution_enabled(&self) -> bool {
+        self.obligation_borrow_migration_to_fixed_execution_enabled != false as u8
+    }
+
+    pub fn is_withdraw_ticket_cancellation_enabled(&self) -> bool {
+        self.withdraw_ticket_cancellation_enabled != false as u8
+    }
+
+
+
+    pub fn resolve_allowed_rollover_time(&self, mode: RolloverMode) -> Result<AllowedRolloverTime> {
+        Ok(match mode {
+            RolloverMode::FromFixedToFixedTerm => {
+                if self.fixed_term_rollover_window_duration_seconds == 0 {
+                    return err!(LendingError::BorrowRolloverExecutionDisabled);
+                }
+                AllowedRolloverTime::BeforeDebtExpiration(
+                    self.fixed_term_rollover_window_duration_seconds,
+                )
+            }
+            RolloverMode::FromFixedToOpenTerm => {
+                if self.open_term_rollover_window_duration_seconds == 0 {
+                    return err!(LendingError::BorrowRolloverExecutionDisabled);
+                }
+                AllowedRolloverTime::BeforeDebtExpiration(
+                    self.open_term_rollover_window_duration_seconds,
+                )
+            }
+            RolloverMode::FromOpenToFixedTerm => {
+                if !self.is_obligation_borrow_migration_to_fixed_execution_enabled() {
+                    return err!(LendingError::BorrowRolloverExecutionDisabled);
+                }
+                AllowedRolloverTime::Always
+            }
+        })
+    }
+
     pub fn is_immutable(&self) -> bool {
         self.immutable != false as u8
     }
+
+    pub fn get_insolvency_risk_unhealthy_ltv(&self) -> Fraction {
+        Fraction::from_percent(self.insolvency_risk_unhealthy_ltv_pct)
+    }
+
+    pub fn get_liquidation_max_debt_close_factor(&self) -> Fraction {
+        Fraction::from_percent(self.liquidation_max_debt_close_factor_pct)
+    }
+
+    pub fn get_max_liquidatable_debt_market_value_at_once(&self) -> Fraction {
+        Fraction::from_num(self.max_liquidatable_debt_market_value_at_once)
+    }
+
+    pub fn get_term_based_full_liquidation_duration_secs(&self) -> Option<u64> {
+        if self.term_based_full_liquidation_duration_secs == 0 {
+            return None;
+        }
+        Some(self.term_based_full_liquidation_duration_secs)
+    }
+
+
+
+
+
+    pub(crate) fn is_permissioned_op(&self, op: PermissionedOp) -> bool {
+        op.intersects(self.get_permissioned_ops())
+    }
+
+    pub fn is_permissioned_market(&self) -> bool {
+        self.permissioning_authority != Pubkey::default()
+    }
+
+    pub fn get_permissioned_ops(&self) -> PermissionedOp {
+        PermissionedOp::from_bits_truncate(self.permissioned_ops)
+    }
+
+
+
+
+
+
+    pub fn is_reserve_rewards_enabled(&self) -> bool {
+        self.reserve_rewards_max_apr_bps > 0
+    }
+}
+
+
+pub enum AllowedRolloverTime {
+
+    Always,
+
+
+
+    BeforeDebtExpiration(u64),
 }
 
 

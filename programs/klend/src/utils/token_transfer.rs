@@ -75,7 +75,7 @@ pub fn deposit_reserve_liquidity_transfer<'a>(
 pub fn deposit_initial_reserve_liquidity_transfer<'a>(
     source_liquidity_deposit: AccountInfo<'a>,
     destination_liquidity_deposit: AccountInfo<'a>,
-    admin_authority: AccountInfo<'a>,
+    source_authority: AccountInfo<'a>,
     liquidity_mint: AccountInfo<'a>,
     liquidity_token_program: AccountInfo<'a>,
     liquidity_deposit_amount: u64,
@@ -91,7 +91,7 @@ pub fn deposit_initial_reserve_liquidity_transfer<'a>(
             token_interface::TransferChecked {
                 from: source_liquidity_deposit,
                 to: destination_liquidity_deposit,
-                authority: admin_authority,
+                authority: source_authority,
                 mint: liquidity_mint,
             },
         ),
@@ -156,6 +156,28 @@ pub fn withdraw_obligation_collateral_transfer<'a>(
     )?;
 
     Ok(())
+}
+
+
+
+
+
+pub fn burn_reserve_collateral_fee<'a>(
+    collateral_token_program: AccountInfo<'a>,
+    reserve_collateral_mint: AccountInfo<'a>,
+    reserve_collateral_supply: AccountInfo<'a>,
+    lending_market_authority: AccountInfo<'a>,
+    authority_signer_seeds: &[&[u8]],
+    collateral_amount: u64,
+) -> Result<()> {
+    spltoken::burn_with_signer(
+        reserve_collateral_mint,
+        reserve_collateral_supply,
+        lending_market_authority,
+        collateral_token_program,
+        collateral_amount,
+        &[authority_signer_seeds],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,27 +345,27 @@ pub fn borrow_obligation_liquidity_transfer<'a>(
     Ok(())
 }
 
-pub fn pay_borrowing_fees_transfer<'a>(
+pub fn reserve_fee_transfer<'a>(
     token_program: AccountInfo<'a>,
     liquidity_mint: AccountInfo<'a>,
-    user_liquidity: AccountInfo<'a>,
+    source_liquidity: AccountInfo<'a>,
     fee_collector: AccountInfo<'a>,
-    user_authority: AccountInfo<'a>,
-    fee: u64,
-    decimals: u8,
+    source_authority: AccountInfo<'a>,
+    fee_amount: u64,
+    mint_decimals: u8,
 ) -> Result<()> {
     token_interface::transfer_checked(
         CpiContext::new(
             token_program,
             token_interface::TransferChecked {
-                from: user_liquidity,
+                from: source_liquidity,
                 to: fee_collector,
-                authority: user_authority,
+                authority: source_authority,
                 mint: liquidity_mint,
             },
         ),
-        fee,
-        decimals,
+        fee_amount,
+        mint_decimals,
     )?;
 
     Ok(())

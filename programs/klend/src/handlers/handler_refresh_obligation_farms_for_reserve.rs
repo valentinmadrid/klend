@@ -6,7 +6,7 @@ use crate::{
     lending_market::{farms_ixs, lending_checks},
     state::{obligation::Obligation, LendingMarket},
     utils::{constraints, seeds, FatAccountLoader},
-    LendingError, Reserve, ReserveFarmKind,
+    xmsg, LendingError, Reserve, ReserveFarmKind,
 };
 
 pub fn process_refresh_obligation_farms_for_reserve(
@@ -28,8 +28,17 @@ pub(crate) fn process_impl_refresh_obligation_farms_for_reserve(
         account_ctx.obligation.key(),
         LendingError::InvalidAccountInput
     );
+   
+   
+   
+   
+    require_keys_eq!(
+        account_ctx.obligation_farm_user_state.load()?.farm_state,
+        account_ctx.reserve_farm_state.key(),
+        LendingError::InvalidAccountInput
+    );
 
-    msg!("RefreshObligationFarmsForReserve {:?}", farm_kind);
+    xmsg!("RefreshObligationFarmsForReserve {:?}", farm_kind);
     let reserve = &account_ctx.reserve.load()?;
     let reserve_address: Pubkey = *account_ctx.reserve.to_account_info().key;
 
@@ -54,7 +63,7 @@ pub(crate) fn process_impl_refresh_obligation_farms_for_reserve(
         amount_for_obligation(&obligation, &reserve_address, farm_kind)
     };
 
-    msg!(
+    xmsg!(
         "RefreshObligationFarmsForReserve amount {} slot {}",
         amount,
         Clock::get()?.slot,
@@ -68,7 +77,7 @@ pub(crate) fn process_impl_refresh_obligation_farms_for_reserve(
     {
         farms_ixs::cpi_set_stake_delegated(account_ctx, reserve, farm_kind, amount)?;
     } else {
-        msg!("Farm stake is unchanged, skipping update");
+        xmsg!("Farm stake is unchanged, skipping update");
     }
 
     Ok(())
@@ -102,11 +111,13 @@ pub struct RefreshObligationFarmsForReserveBase<'info> {
     #[account(has_one = lending_market)]
     pub reserve: AccountLoader<'info, Reserve>,
 
-    /// CHECK: Checked against the reserve's stored farm account + CPI checks
+    /// CHECK: Checked against the reserve's stored farm account + the
+
+
+
     #[account(mut)]
     pub reserve_farm_state: AccountInfo<'info>,
 
-    /// CHECK: Checked against the farm state account in CPI
     #[account(mut)]
     pub obligation_farm_user_state: AccountLoader<'info, FarmsUserState>,
 

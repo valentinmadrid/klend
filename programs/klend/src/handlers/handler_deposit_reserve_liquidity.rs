@@ -13,8 +13,11 @@ use crate::{
     gen_signer_seeds,
     lending_market::{lending_checks, lending_operations},
     state::{LendingMarket, Reserve},
-    utils::{seeds, token_transfer},
-    DepositLiquidityResult, LendingAction,
+    utils::{
+        permissioning::{check_permissions, PermissionedOp},
+        seeds, token_transfer,
+    },
+    xmsg, DepositLiquidityResult, LendingAction,
 };
 
 pub fn process(ctx: Context<DepositReserveLiquidity>, liquidity_amount: u64) -> Result<()> {
@@ -37,11 +40,24 @@ pub fn process(ctx: Context<DepositReserveLiquidity>, liquidity_amount: u64) -> 
     let reserve = &mut ctx.accounts.reserve.load_mut()?;
     let lending_market = &ctx.accounts.lending_market.load()?;
 
+    check_permissions(
+        lending_market,
+        &[&reserve],
+        PermissionedOp::DEPOSIT,
+        ctx.remaining_accounts.last(),
+    )?;
+
     let lending_market_key = ctx.accounts.lending_market.key();
     let authority_signer_seeds =
         gen_signer_seeds!(lending_market_key.as_ref(), lending_market.bump_seed as u8);
 
-    refresh_reserve(reserve, &clock, None, lending_market.referral_fee_bps)?;
+    refresh_reserve(
+        reserve,
+        &clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
 
     let initial_reserve_token_balance = token_interface::accessor::amount(
         &ctx.accounts.reserve_liquidity_supply.to_account_info(),
@@ -52,7 +68,7 @@ pub fn process(ctx: Context<DepositReserveLiquidity>, liquidity_amount: u64) -> 
         collateral_amount,
     } = lending_operations::deposit_reserve_liquidity(reserve, &clock, liquidity_amount)?;
 
-    msg!(
+    xmsg!(
         "pnl: Depositing in reserve {} liquidity {}",
         ctx.accounts.reserve.key(),
         liquidity_amount

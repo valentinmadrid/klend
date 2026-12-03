@@ -5,7 +5,7 @@ use crate::{
     lending_market::lending_operations,
     state::Reserve,
     utils::{constraints, prices::get_price, PROGRAM_VERSION},
-    LendingError, LendingMarket,
+    xmsg, LendingError, LendingMarket,
 };
 
 pub fn process(ctx: Context<RefreshReserve>) -> Result<()> {
@@ -20,11 +20,9 @@ pub fn process(ctx: Context<RefreshReserve>) -> Result<()> {
         LendingError::ReserveDeprecated
     );
 
-    let price_res = if lending_operations::is_price_refresh_needed(
-        reserve,
-        lending_market,
-        clock.unix_timestamp,
-    ) {
+    let price_res = if reserve.config.is_emergency_mode() {
+        None
+    } else {
         reserve.config.token_info.validate_token_info_config(
             ctx.accounts.pyth_oracle.as_ref(),
             ctx.accounts.switchboard_price_oracle.as_ref(),
@@ -40,8 +38,6 @@ pub fn process(ctx: Context<RefreshReserve>) -> Result<()> {
             ctx.accounts.scope_prices.as_ref(),
             clock,
         )?
-    } else {
-        None
     };
 
     lending_operations::refresh_reserve(
@@ -49,11 +45,10 @@ pub fn process(ctx: Context<RefreshReserve>) -> Result<()> {
         clock,
         price_res,
         lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
     )?;
-    let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
-    lending_operations::refresh_reserve_limit_timestamps(reserve, timestamp);
 
-    msg!(
+    xmsg!(
         "Token: {} Price: {}",
         &reserve.config.token_info.symbol(),
         reserve.liquidity.get_market_price().to_display()

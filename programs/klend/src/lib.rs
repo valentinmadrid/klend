@@ -3,17 +3,25 @@
 
 use anchor_lang::prelude::*;
 
+
+#[macro_use]
+mod msg_ban;
+
 mod handlers;
 pub mod lending_market;
 pub mod state;
 pub mod utils;
 
+pub use handlers::handler_clone_reserve_config::ReserveConfigCustomizationArgs;
 pub use lending_market::lending_operations::utils::validate_reserve_config_integrity;
 use utils::constraints::emergency_mode_disabled;
 use withdraw_ticket::ProgressCallbackType;
 
 use crate::handlers::*;
-pub use crate::{state::*, utils::fraction};
+pub use crate::{
+    handlers::handler_calculate_ctoken_exchange_rate::ExchangeRateWithDecimals, state::*,
+    utils::fraction,
+};
 
 #[cfg(feature = "staging")]
 declare_id!("SLendK7ySfcEzyaFqy93gDnD3RtrpXJcnRwb6zFHJSh");
@@ -60,6 +68,13 @@ pub mod kamino_lending {
         handler_init_reserve::process(ctx)
     }
 
+    pub fn clone_reserve_config<'info>(
+        ctx: Context<'_, '_, '_, 'info, CloneReserveConfig<'info>>,
+        customizations: ReserveConfigCustomizationArgs,
+    ) -> Result<()> {
+        handler_clone_reserve_config::process(ctx, customizations)
+    }
+
     pub fn init_farms_for_reserve(ctx: Context<InitFarmsForReserve>, mode: u8) -> Result<()> {
         handler_init_farms_for_reserve::process(ctx, mode)
     }
@@ -83,6 +98,12 @@ pub mod kamino_lending {
 
     pub fn seed_deposit_on_init_reserve(ctx: Context<SeedDepositOnInitReserve>) -> Result<()> {
         handler_seed_deposit_on_init_reserve::process(ctx)
+    }
+
+
+    #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
+    pub fn topup_reserve_rewards(ctx: Context<TopupReserveRewards>, amount: u64) -> Result<()> {
+        handler_topup_reserve_rewards::process(ctx, amount)
     }
 
     #[deprecated(
@@ -115,6 +136,12 @@ pub mod kamino_lending {
         skip_price_updates: bool,
     ) -> Result<()> {
         handler_refresh_reserves_batch::process(ctx, skip_price_updates)
+    }
+
+    pub fn calculate_ctoken_exchange_rate(
+        ctx: Context<CalculateCTokenExchangeRate>,
+    ) -> Result<ExchangeRateWithDecimals> {
+        handler_calculate_ctoken_exchange_rate::process(ctx)
     }
 
     #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
@@ -240,8 +267,8 @@ pub mod kamino_lending {
     }
 
     #[access_control(emergency_mode_disabled(&ctx.accounts.repay_accounts.lending_market))]
-    pub fn repay_and_withdraw_and_redeem(
-        ctx: Context<RepayAndWithdraw>,
+    pub fn repay_and_withdraw_and_redeem<'info>(
+        ctx: Context<'_, '_, '_, 'info, RepayAndWithdraw<'info>>,
         repay_amount: u64,
         withdraw_collateral_amount: u64,
     ) -> Result<()> {
@@ -323,13 +350,13 @@ pub mod kamino_lending {
     pub fn liquidate_obligation_and_redeem_reserve_collateral(
         ctx: Context<LiquidateObligationAndRedeemReserveCollateral>,
         liquidity_amount: u64,
-        min_acceptable_received_liquidity_amount: u64,
+        min_received_liquidity_amount: u64,
         max_allowed_ltv_override_percent: u64,
     ) -> Result<()> {
         handler_liquidate_obligation_and_redeem_reserve_collateral::process_v1(
             ctx,
             liquidity_amount,
-            min_acceptable_received_liquidity_amount,
+            min_received_liquidity_amount,
             max_allowed_ltv_override_percent,
         )
     }
@@ -338,14 +365,59 @@ pub mod kamino_lending {
     pub fn liquidate_obligation_and_redeem_reserve_collateral_v2(
         ctx: Context<LiquidateObligationAndRedeemReserveCollateralV2>,
         liquidity_amount: u64,
-        min_acceptable_received_liquidity_amount: u64,
+        min_received_liquidity_amount: u64,
         max_allowed_ltv_override_percent: u64,
     ) -> Result<()> {
         handler_liquidate_obligation_and_redeem_reserve_collateral::process_v2(
             ctx,
             liquidity_amount,
-            min_acceptable_received_liquidity_amount,
+            min_received_liquidity_amount,
             max_allowed_ltv_override_percent,
+        )
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    #[access_control(emergency_mode_disabled(&ctx.accounts.order_execution_accounts.lending_market))]
+    pub fn execute_obligation_order<'info>(
+        ctx: Context<'_, '_, '_, 'info, ExecuteObligationOrder<'info>>,
+        order_index: u8,
+        expected_opportunity_type: u8,
+        max_given_liquidity_amount: u64,
+        min_received_liquidity_amount: u64,
+    ) -> Result<()> {
+        handler_execute_obligation_order::process(
+            ctx,
+            order_index,
+            expected_opportunity_type,
+            max_given_liquidity_amount,
+            min_received_liquidity_amount,
         )
     }
 
@@ -412,28 +484,105 @@ pub mod kamino_lending {
         ctx: Context<SetObligationOrder>,
         index: u8,
         order: ObligationOrder,
+        min_expected_current_opportunity_parameter_sf: u128,
     ) -> Result<()> {
-        handler_set_obligation_order::process(ctx, index, order)
+        handler_set_obligation_order::process(
+            ctx,
+            index,
+            order,
+            min_expected_current_opportunity_parameter_sf,
+        )
     }
 
+    #[deprecated(
+        since = "1.23.0",
+        note = "Please use `_v2` variant of the handler instead"
+    )]
     #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
     pub fn set_borrow_order(
         ctx: Context<SetBorrowOrder>,
         order_config: BorrowOrderConfigArgs,
         min_expected_current_remaining_debt_amount: u64,
     ) -> Result<()> {
-        handler_set_borrow_order::process(
+        handler_set_borrow_order::process_v1(
             ctx,
             order_config,
             min_expected_current_remaining_debt_amount,
         )
     }
 
+    #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
+    pub fn set_borrow_order_v2(
+        ctx: Context<SetBorrowOrder>,
+        order_idx: u8,
+        order_config: BorrowOrderConfigArgs,
+        min_expected_current_remaining_debt_amount: u64,
+    ) -> Result<()> {
+        handler_set_borrow_order::process_v2(
+            ctx,
+            order_idx,
+            order_config,
+            min_expected_current_remaining_debt_amount,
+        )
+    }
+
+    #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
+    pub fn update_obligation_config(
+        ctx: Context<UpdateObligationConfig>,
+        mode: UpdateObligationConfigMode,
+        value: Vec<u8>,
+    ) -> Result<()> {
+        handler_update_obligation_config::process(ctx, mode, &value)
+    }
+
+    #[access_control(emergency_mode_disabled(&ctx.accounts.rollover_accounts.lending_market))]
+    pub fn rollover_fixed_term_borrow<'info>(
+        ctx: Context<'_, '_, '_, 'info, RolloverFixedTermBorrow<'info>>,
+    ) -> Result<()> {
+        handler_rollover_fixed_term_borrow::process(ctx)
+    }
+
+    #[deprecated(
+        since = "1.23.0",
+        note = "Please use `_v2` variant of the handler instead"
+    )]
     #[access_control(emergency_mode_disabled(&ctx.accounts.borrow_accounts.lending_market))]
     pub fn fill_borrow_order<'info>(
         ctx: Context<'_, '_, '_, 'info, FillBorrowOrder<'info>>,
     ) -> Result<()> {
-        handler_fill_borrow_order::process(ctx)
+        handler_fill_borrow_order::process_v1(ctx)
+    }
+
+    #[access_control(emergency_mode_disabled(&ctx.accounts.borrow_accounts.lending_market))]
+    pub fn fill_borrow_order_v2<'info>(
+        ctx: Context<'_, '_, '_, 'info, FillBorrowOrder<'info>>,
+        order_idx: u8,
+    ) -> Result<()> {
+        handler_fill_borrow_order::process_v2(ctx, order_idx)
+    }
+
+   
+    pub fn initiate_obligation_ownership_transfer(
+        ctx: Context<InitiateObligationOwnershipTransfer>,
+        new_owner: Pubkey,
+    ) -> Result<()> {
+        handler_initiate_obligation_ownership_transfer::process(ctx, new_owner)
+    }
+
+    pub fn approve_obligation_ownership_transfer(
+        ctx: Context<ApproveObligationOwnershipTransfer>,
+    ) -> Result<()> {
+        handler_approve_obligation_ownership_transfer::process(ctx)
+    }
+
+    pub fn accept_obligation_ownership(ctx: Context<AcceptObligationOwnership>) -> Result<()> {
+        handler_accept_obligation_ownership_transfer::process(ctx)
+    }
+
+    pub fn abort_obligation_ownership_transfer(
+        ctx: Context<AbortObligationOwnershipTransfer>,
+    ) -> Result<()> {
+        handler_abort_obligation_ownership_transfer::process(ctx)
     }
 
     #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
@@ -459,6 +608,19 @@ pub mod kamino_lending {
         handler_recover_invalid_ticket_collateral::process(ctx)
     }
 
+    #[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]
+    pub fn cancel_withdraw_ticket(
+        ctx: Context<CancelWithdrawTicket>,
+        ticket_sequence_number: u64,
+        collateral_amount_to_cancel: u64,
+    ) -> Result<()> {
+        handler_cancel_withdraw_ticket::process(
+            ctx,
+            ticket_sequence_number,
+            collateral_amount_to_cancel,
+        )
+    }
+
     pub fn init_global_config(ctx: Context<InitGlobalConfig>) -> Result<()> {
         handler_init_global_config::process(ctx)
     }
@@ -475,7 +637,6 @@ pub mod kamino_lending {
         handler_update_global_config_admin::process(ctx)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn idl_missing_types(
         _ctx: Context<UpdateReserveConfig>,
         _reserve_farm_kind: ReserveFarmKind,
@@ -714,8 +875,8 @@ pub enum LendingError {
     InvalidTokenAccount,
     #[msg("Can't deposit into this reserve outside elevation group")]
     DepositDisabledOutsideElevationGroup,
-    #[msg("Cannot calculate referral amount due to slots mismatch")]
-    CannotCalculateReferralAmountDueToSlotsMismatch,
+    #[msg("[DEPRECATED] Cannot calculate referral amount due to slots mismatch")]
+    DeprecatedCannotCalculateReferralAmountDueToSlotsMismatch,
     #[msg("Obligation owners must match")]
     ObligationOwnersMustMatch,
     #[msg("Obligations must match")]
@@ -738,7 +899,7 @@ pub enum LendingError {
     RepayTooSmallForFullLiquidation,
     #[msg("Liquidator provided repay amount lower than required by liquidation rules")]
     InsufficientRepayAmount,
-    #[msg("Obligation order of the given index cannot exist")]
+    #[msg("Order of the given index cannot exist")]
     OrderIndexOutOfBounds,
     #[msg("Given order configuration has wrong parameters")]
     InvalidOrderConfiguration,
@@ -764,10 +925,10 @@ pub enum LendingError {
     TransactionIncludesRestrictedPrograms,
     #[msg("There is no borrow order requesting debt in the given asset")]
     BorrowOrderDebtLiquidityMintMismatch,
-    #[msg("Reserve used for fill exceeds the maximum borrow rate specified by the order")]
-    BorrowOrderMaxBorrowRateExceeded,
-    #[msg("Reserve used for fill defines a debt term shorter than specified by the order")]
-    BorrowOrderMinDebtTermInsufficient,
+    #[msg("Debt reserve's max borrow rate exceeds the owner's accepted maximum")]
+    DebtReserveMaxBorrowRateExceeded,
+    #[msg("Debt reserve's debt term is shorter than the owner's accepted minimum")]
+    DebtReserveMinDebtTermInsufficient,
     #[msg("Borrow order can no longer be filled")]
     BorrowOrderFillTimeLimitExceeded,
     #[msg("Cannot borrow from a reserve that reached its debt maturity timestamp")]
@@ -814,6 +975,86 @@ pub enum LendingError {
         "One or more accounts required by the ticket's configured progress callback are missing"
     )]
     WithdrawTicketProgressCallbackAccountsMissing,
+    #[msg("Configuring auto-rollover on loans is disabled by market owner")]
+    BorrowRolloverConfigurationDisabled,
+    #[msg("Invalid specification of the Obligation's part to be configured")]
+    InvalidObligationConfigUpdateSubject,
+    #[msg("Auto-rollover must use a target reserve of the same token")]
+    BorrowRolloverLiquidityMintMismatch,
+    #[msg("The given borrow is not fixed-term and does not require rolling over")]
+    ObligationBorrowRolloverNotApplicable,
+    #[msg("The given borrow is outside the corresponding market-configured rollover window")]
+    ObligationBorrowOutsideRolloverWindow,
+    #[msg("Obligation's owner did not opt-in for auto-rollover of the given borrow")]
+    ObligationBorrowRolloverNotEnabledByOwner,
+    #[msg("Obligation's owner did not allow to roll over into terms offered by the given reserve")]
+    ObligationBorrowRolloverTargetReserveMismatch,
+    #[msg("Executing auto-rollover is disabled by market owner")]
+    BorrowRolloverExecutionDisabled,
+    #[msg("Obligation internal state accounting has been unexpectedly modified")]
+    ObligationAccountingMismatch,
+    #[msg("Partial rollover amount is below the market-configured minimum value")]
+    PartialRolloverValueTooSmall,
+    #[msg(
+        "Pre-existing rollover configuration of the loan cannot be overwritten by the operation"
+    )]
+    ObligationBorrowRolloverConfigMismatch,
+    #[msg("Rollover into existing borrow must prolong the remaining debt term")]
+    ObligationBorrowRolloverMustProlongDebtTerm,
+    #[msg("Rollover is not supported for obligations in an elevation group")]
+    RolloverNotSupportedInElevationGroup,
+    #[msg("Cancelling withdraw tickets is disabled by the market")]
+    WithdrawTicketCancellationDisabled,
+    #[msg("Cannot use ticket that was already fully-cancelled")]
+    WithdrawTicketFullyCancelled,
+    #[msg("Cannot clone config from a reserve that is disabled")]
+    CloneSourceReserveDisabled,
+    #[msg("Cannot clone config into a reserve that has been in use")]
+    CloneTargetReserveAlreadyInUse,
+    #[msg("Cannot clone config between reserves of different mints")]
+    ClonedReserveLiquidityMintMismatch,
+    #[msg("Reserve emergency mode is enabled")]
+    ReserveEmergencyMode,
+    #[msg("Obligation ownership transfer is in progress")]
+    ObligationOwnershipTransferInProgress,
+    #[msg("Obligation ownership transfer is not in initiated state")]
+    ObligationOwnershipTransferNotInInitiatedState,
+    #[msg("Obligation pending owner not set")]
+    ObligationPendingOwnerNotSet,
+    #[msg("Invalid pending owner address")]
+    ObligationInvalidPendingOwner,
+    #[msg("Obligation ownership transfer not approved by admin")]
+    ObligationOwnershipTransferNotApproved,
+    #[msg("Obligation has active borrow orders")]
+    ObligationHasActiveBorrowOrders,
+    #[msg("Only ComputeBudget instructions may accompany this instruction")]
+    OnlyComputeBudgetCompanionIxsAllowed,
+    #[msg("Required permissioning account is missing")]
+    MissingPermissioner,
+    #[msg("Reserve rewards are disabled on this market (reserve_rewards_max_apr_bps is 0)")]
+    ReserveRewardsDisabled,
+    #[msg("Transaction includes a nonce instruction, which is not allowed for admin operations")]
+    TransactionIncludesNonceInstruction,
+    #[msg("Execution of obligation orders is disabled")]
+    ObligationOrderExecutionDisabled,
+    #[msg("Obligation order at the given index is inactive or its condition is not currently met")]
+    ObligationOrderConditionNotMet,
+    #[msg("Order execution breaches the executor's slippage bounds: liquidity given exceeds the max, or received is below the min")]
+    OrderExecutionSlippageExceeded,
+    #[msg("The given debt reserve's mint does not match the order's debt mint")]
+    ObligationOrderDebtMintMismatch,
+    #[msg("Executed obligation order amount has value below the market-configured minimum")]
+    ObligationOrderExecutionValueTooSmall,
+    #[msg(
+        "Obligation order's remaining amount would have value below the market-configured minimum"
+    )]
+    ObligationOrderRemainingValueTooSmall,
+    #[msg("The given collateral reserve's mint does not match the order's collateral mint")]
+    ObligationOrderCollateralMintMismatch,
+    #[msg("The order's opportunity type does not match the one expected by the executor")]
+    ObligationOrderOpportunityTypeMismatch,
+    #[msg("Obligation has active obligation orders")]
+    ObligationHasActiveObligationOrders,
 }
 
 pub type LendingResult<T = ()> = std::result::Result<T, LendingError>;

@@ -14,7 +14,10 @@ use crate::{
     lending_market::{lending_checks, lending_operations},
     refresh_farms,
     state::{obligation::Obligation, CalculateBorrowResult, LendingMarket, Reserve},
-    utils::{seeds, token_transfer, FatAccountLoader},
+    utils::{
+        permissioning::{check_permissions_and_strip, PermissionedOp},
+        seeds, token_transfer, FatAccountLoader,
+    },
     xmsg, BorrowSize, LendingAction, LendingError, ReferrerTokenState, ReserveFarmKind,
 };
 
@@ -60,7 +63,7 @@ pub fn borrow_obligation_liquidity_process_impl<'info>(
     remaining_accounts: &[AccountInfo<'info>],
     borrow_size: BorrowSize,
 ) -> Result<u64> {
-    msg!("borrow_size {:?}", borrow_size);
+    xmsg!("borrow_size {:?}", borrow_size);
     lending_checks::borrow_obligation_liquidity_checks(accounts)?;
 
     let borrow_reserve = &mut accounts.borrow_reserve.load_mut()?;
@@ -68,6 +71,13 @@ pub fn borrow_obligation_liquidity_process_impl<'info>(
     let obligation = &mut accounts.obligation.load_mut()?;
     let lending_market_key = accounts.lending_market.key();
     let clock = &Clock::get()?;
+
+    let remaining_accounts = check_permissions_and_strip(
+        lending_market,
+        &[&borrow_reserve],
+        PermissionedOp::BORROW,
+        remaining_accounts,
+    )?;
 
     let authority_signer_seeds =
         gen_signer_seeds!(lending_market_key.as_ref(), lending_market.bump_seed as u8);

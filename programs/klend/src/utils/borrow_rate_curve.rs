@@ -7,12 +7,15 @@
 
 
 
+
+use std::cmp::min;
+
 use anchor_lang::prelude::*;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::{
     utils::{Fraction, FractionExtra, FULL_BPS},
-    LendingError,
+    xmsg, LendingError,
 };
 
 pub const MAX_UTILIZATION_RATE_BPS: u32 = FULL_BPS as u32;
@@ -88,6 +91,14 @@ impl CurvePoint {
             borrow_rate_bps,
         }
     }
+
+    pub fn utilization_rate(&self) -> Fraction {
+        Fraction::from_bps(self.utilization_rate_bps)
+    }
+
+    pub fn borrow_rate(&self) -> Fraction {
+        Fraction::from_bps(self.borrow_rate_bps)
+    }
 }
 
 impl CurveSegment {
@@ -96,11 +107,11 @@ impl CurveSegment {
             .borrow_rate_bps
             .checked_sub(start.borrow_rate_bps)
             .ok_or_else(|| {
-                msg!("Borrow rate must be ever growing in the curve");
+                xmsg!("Borrow rate must be ever growing in the curve");
                 error!(LendingError::InvalidBorrowRateCurvePoint)
             })?;
         if end.utilization_rate_bps <= start.utilization_rate_bps {
-            msg!("Utilization rate must be ever growing in the curve");
+            xmsg!("Utilization rate must be ever growing in the curve");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
         let slope_denom = end
@@ -124,19 +135,25 @@ impl CurveSegment {
        
        
 
-        let start_utilization_rate = Fraction::from_bps(self.start_point.utilization_rate_bps);
-
         let coef = utilization_rate
-            .checked_sub(start_utilization_rate)
+            .checked_sub(self.start_point.utilization_rate())
             .ok_or_else(|| error!(LendingError::InvalidUtilizationRate))?;
 
         let nom = coef * u128::from(self.slope_nom);
 
         let base_rate = nom / u128::from(self.slope_denom);
 
-        let offset = Fraction::from_bps(self.start_point.borrow_rate_bps);
+        let rate = base_rate + self.start_point.borrow_rate();
 
-        Ok(base_rate + offset)
+       
+       
+        Ok(min(rate, self.end_borrow_rate()))
+    }
+
+    fn end_borrow_rate(&self) -> Fraction {
+        let end_borrow_rate_bps =
+            u64::from(self.start_point.borrow_rate_bps) + u64::from(self.slope_nom);
+        Fraction::from_bps(end_borrow_rate_bps)
     }
 }
 
@@ -147,12 +164,12 @@ impl BorrowRateCurve {
 
        
         if pts[0].utilization_rate_bps != 0 {
-            msg!("First point of borrowing rate curve must have an utilization rate of 0");
+            xmsg!("First point of borrowing rate curve must have an utilization rate of 0");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
 
         if pts[10].utilization_rate_bps != MAX_UTILIZATION_RATE_BPS {
-            msg!("Last point of borrowing rate curve must have an utilization rate of 1");
+            xmsg!("Last point of borrowing rate curve must have an utilization rate of 1");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
 
@@ -161,19 +178,19 @@ impl BorrowRateCurve {
         for pt in pts.iter().skip(1) {
             if last_pt.utilization_rate_bps == MAX_UTILIZATION_RATE_BPS {
                 if pt.utilization_rate_bps != MAX_UTILIZATION_RATE_BPS {
-                    msg!(
+                    xmsg!(
                         "Last point of borrowing rate curve must have an utilization rate of 1 but lower utilization \
                         rate found after last point"
                     );
                     return err!(LendingError::InvalidBorrowRateCurvePoint);
                 }
             } else if pt.utilization_rate_bps <= last_pt.utilization_rate_bps {
-                msg!("Borrowing rate curve points must be sorted by utilization rate");
+                xmsg!("Borrowing rate curve points must be sorted by utilization rate");
                 return err!(LendingError::InvalidBorrowRateCurvePoint);
             }
            
             if pt.borrow_rate_bps < last_pt.borrow_rate_bps {
-                msg!("Borrowing rate must growing in the curve");
+                xmsg!("Borrowing rate must growing in the curve");
                 return err!(LendingError::InvalidBorrowRateCurvePoint);
             }
             last_pt = *pt;
@@ -183,17 +200,17 @@ impl BorrowRateCurve {
 
     pub fn from_points(pts: &[CurvePoint]) -> Result<Self> {
         if pts.len() < 2 {
-            msg!("Borrowing rate curve must have at least 2 points");
+            xmsg!("Borrowing rate curve must have at least 2 points");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
         if pts.len() > 11 {
-            msg!("Borrowing rate curve must have at most 11 points");
+            xmsg!("Borrowing rate curve must have at most 11 points");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
        
         let last = pts.last().unwrap();
         if last.utilization_rate_bps != MAX_UTILIZATION_RATE_BPS {
-            msg!("Last point of borrowing rate curve must have an utilization rate of 1");
+            xmsg!("Last point of borrowing rate curve must have an utilization rate of 1");
             return err!(LendingError::InvalidBorrowRateCurvePoint);
         }
         let mut points = [*last; 11];
@@ -280,7 +297,7 @@ impl BorrowRateCurve {
 
     pub fn get_borrow_rate(&self, utilization_rate: Fraction) -> Result<Fraction> {
         let utilization_rate = if utilization_rate > Fraction::ONE {
-            msg!(
+            xmsg!(
                 "Warning: utilization rate is greater than 100% (scaled): {}",
                 utilization_rate.to_bits()
             );
@@ -319,6 +336,13 @@ impl BorrowRateCurve {
         segment.get_borrow_rate(utilization_rate)
     }
 }
+
+
+
+
+
+
+
 
 
 

@@ -1,22 +1,48 @@
 use std::{
     cmp::Ordering,
     fmt::{self, Display, Formatter},
+    iter,
     ops::RangeInclusive,
 };
 
-use anchor_lang::{account, err, prelude::*, solana_program::clock::Slot, Result};
+use anchor_lang::{account, err, prelude::*, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
 use derivative::Derivative;
+use num_enum::{IntoPrimitive, TryFromPrimitive};
+#[cfg(feature = "serde")]
+use strum::EnumIter;
+use strum::EnumString;
 
 use crate::{
-    obligation_order_operations::{ConditionType, OpportunityType},
-    state::{LastUpdate, LtvMaxWithdrawalCheck},
+    obligation_order_operations::{
+        ConditionType, OpportunityType, OrderCondition, OrderOpportunity, OrderSize,
+    },
+    state::{LastUpdate, LtvMaxWithdrawalCheck, Reserve},
     utils::{
-        accounts::default_array, BigFraction, Fraction, FractionExtra, IterExt,
-        ELEVATION_GROUP_NONE, OBLIGATION_SIZE, U256,
+        accounts::default_array, BigFraction, Fraction, FractionExtra, ELEVATION_GROUP_NONE,
+        OBLIGATION_SIZE, SECONDS_PER_DAY, U256,
     },
     xmsg, BigFractionBytes, LendingError, ReserveConfig,
 };
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum OwnershipTransferState {
+
+    None = 0,
+
+    Initiated = 1,
+
+    Approved = 2,
+}
+
+
+
+pub const MAX_TAIL_BORROW_ORDERS: usize = 2;
+
+
+pub const MAX_BORROW_ORDERS: usize = MAX_TAIL_BORROW_ORDERS + 1;
 
 static_assertions::const_assert_eq!(OBLIGATION_SIZE, std::mem::size_of::<Obligation>());
 static_assertions::const_assert_eq!(0, std::mem::size_of::<Obligation>() % 8);
@@ -80,8 +106,11 @@ pub struct Obligation {
 
     pub num_of_obsolete_borrow_reserves: u8,
 
+
+    pub ownership_transfer_state: u8,
+
     #[derivative(Debug = "ignore")]
-    pub reserved: [u8; 4],
+    pub reserved: [u8; 3],
 
     pub highest_borrow_factor_pct: u64,
 
@@ -95,10 +124,26 @@ pub struct Obligation {
 
 
 
-    pub borrow_order: BorrowOrder,
+
+
+
+
+
+
+
+
+
+    pub head_borrow_order: BorrowOrder,
+
+
+
+    pub pending_owner: Pubkey,
+
+
+    pub tail_borrow_orders: [BorrowOrder; MAX_TAIL_BORROW_ORDERS],
 
     #[derivative(Debug = "ignore")]
-    pub padding_3: [u64; 73],
+    pub padding_3: [u64; 29],
 }
 
 impl Default for Obligation {
@@ -130,7 +175,10 @@ impl Default for Obligation {
             autodeleverage_target_ltv_pct: 0,
             autodeleverage_margin_call_started_timestamp: 0,
             obligation_orders: default_array(),
-            borrow_order: Default::default(),
+            head_borrow_order: Default::default(),
+            pending_owner: Pubkey::default(),
+            tail_borrow_orders: default_array(),
+            ownership_transfer_state: OwnershipTransferState::None.into(),
         }
     }
 }
@@ -189,7 +237,7 @@ impl Obligation {
     pub fn init(&mut self, params: InitObligationParams) {
         *self = Self::default();
         self.tag = params.tag;
-        self.last_update = LastUpdate::new(params.current_slot);
+        self.last_update = LastUpdate::new(&params.clock);
         self.lending_market = params.lending_market;
         self.owner = params.owner;
         self.deposits = params.deposits;
@@ -201,6 +249,10 @@ impl Obligation {
     pub fn loan_to_value(&self) -> Fraction {
         Fraction::from_bits(self.borrow_factor_adjusted_debt_value_sf)
             / Fraction::from_bits(self.deposited_value_sf)
+    }
+
+    pub fn deposited_value(&self) -> Fraction {
+        Fraction::from_bits(self.deposited_value_sf)
     }
 
     pub fn no_bf_loan_to_value(&self) -> Fraction {
@@ -294,16 +346,8 @@ impl Obligation {
         &self,
         deposit_reserve: Pubkey,
     ) -> Result<&ObligationCollateral> {
-        if self.is_active_deposits_empty() {
-            xmsg!("Obligation has no deposits");
-            return err!(LendingError::ObligationDepositsEmpty);
-        }
-        let collateral = self
-            .deposits
-            .iter()
-            .find(|collateral| collateral.deposit_reserve == deposit_reserve)
-            .ok_or(LendingError::InvalidObligationCollateral)?;
-        Ok(collateral)
+        let collateral_index = self.position_of_collateral_in_deposits(deposit_reserve)?;
+        Ok(&self.deposits[collateral_index])
     }
 
 
@@ -333,10 +377,14 @@ impl Obligation {
             xmsg!("Obligation has no deposits");
             return err!(LendingError::ObligationDepositsEmpty);
         }
+        self.find_collateral_index_in_deposits(deposit_reserve)
+            .ok_or(error!(LendingError::InvalidObligationCollateral))
+    }
+
+    pub fn find_collateral_index_in_deposits(&self, deposit_reserve: Pubkey) -> Option<usize> {
         self.deposits
             .iter()
             .position(|collateral| collateral.deposit_reserve == deposit_reserve)
-            .ok_or(error!(LendingError::InvalidObligationCollateral))
     }
 
 
@@ -375,7 +423,6 @@ impl Obligation {
         &mut self,
         borrow_reserve: Pubkey,
         cumulative_borrow_rate: BigFraction,
-        current_timestamp: u64,
     ) -> Result<(&mut ObligationLiquidity, usize)> {
         if let Some(liquidity_index) = self.find_liquidity_index_in_borrows(borrow_reserve) {
             Ok((&mut self.borrows[liquidity_index], liquidity_index))
@@ -385,8 +432,7 @@ impl Obligation {
             .enumerate()
             .find(|c| !c.1.is_active())
         {
-            *liquidity =
-                ObligationLiquidity::new(borrow_reserve, cumulative_borrow_rate, current_timestamp);
+            *liquidity = ObligationLiquidity::new(borrow_reserve, cumulative_borrow_rate);
 
             Ok((liquidity, index))
         } else {
@@ -395,7 +441,7 @@ impl Obligation {
         }
     }
 
-    fn find_liquidity_index_in_borrows(&self, borrow_reserve: Pubkey) -> Option<usize> {
+    pub fn find_liquidity_index_in_borrows(&self, borrow_reserve: Pubkey) -> Option<usize> {
         self.borrows
             .iter()
             .position(|liquidity| liquidity.borrow_reserve == borrow_reserve)
@@ -438,6 +484,68 @@ impl Obligation {
     }
 
 
+    pub fn get_active_borrow_mut(&mut self, index: usize) -> Result<&mut ObligationLiquidity> {
+        let Some(borrow) = self.borrows.get_mut(index) else {
+            xmsg!("Invalid obligation borrow index: {}", index);
+            return err!(LendingError::InvalidObligationLiquidity);
+        };
+        if !borrow.is_active() {
+            xmsg!("Obligation borrow slot {} not active", index);
+            return err!(LendingError::InvalidObligationLiquidity);
+        }
+        Ok(borrow)
+    }
+
+
+    pub fn get_borrow_order(&self, index: usize) -> Result<&BorrowOrder> {
+        if index == 0 {
+            return Ok(&self.head_borrow_order);
+        }
+        self.tail_borrow_orders
+            .get(index - 1)
+            .ok_or_else(|| error!(LendingError::OrderIndexOutOfBounds))
+    }
+
+
+    pub fn get_borrow_order_mut(&mut self, index: usize) -> Result<&mut BorrowOrder> {
+        if index == 0 {
+            return Ok(&mut self.head_borrow_order);
+        }
+        self.tail_borrow_orders
+            .get_mut(index - 1)
+            .ok_or_else(|| error!(LendingError::OrderIndexOutOfBounds))
+    }
+
+
+    pub fn borrow_orders(&self) -> impl Iterator<Item = &BorrowOrder> {
+        iter::once(&self.head_borrow_order).chain(self.tail_borrow_orders.iter())
+    }
+
+
+
+    pub fn active_borrow_orders(&self) -> impl Iterator<Item = &BorrowOrder> {
+        self.borrow_orders()
+            .filter(|order| order.remaining_debt_amount > 0)
+    }
+
+
+    pub fn active_obligation_orders(&self) -> impl Iterator<Item = &ObligationOrder> {
+        self.obligation_orders
+            .iter()
+            .filter(|order| order.is_active())
+    }
+
+
+
+    pub fn clear_expired_borrow_orders(&mut self, timestamp: u64) {
+        for borrow_order in
+            iter::once(&mut self.head_borrow_order).chain(self.tail_borrow_orders.iter_mut())
+        {
+            borrow_order.clear_if_past_fillable_timestamp(timestamp);
+        }
+    }
+
+
 
 
 
@@ -474,6 +582,11 @@ impl Obligation {
 
     pub fn has_referrer(&self) -> bool {
         self.referrer != Pubkey::default()
+    }
+
+
+    pub fn referrer(&self) -> Option<Pubkey> {
+        Some(self.referrer).filter(|referrer| referrer != &Pubkey::default())
     }
 
     pub fn update_has_debt(&mut self) {
@@ -525,33 +638,109 @@ impl Obligation {
 
 
 
-    pub fn single_debt(&self) -> Option<&ObligationLiquidity> {
-        self.active_borrows().only_element()
-    }
-
-
-
-
-
-
-    pub fn single_collateral(&self) -> Option<&ObligationCollateral> {
-        self.active_deposits().only_element()
-    }
-
-
-
-
-
-
     pub fn is_single_debt_single_coll(&self) -> bool {
         self.active_deposits_count() == 1 && self.active_borrows_count() == 1
+    }
+
+
+    pub fn ownership_transfer_state(&self) -> OwnershipTransferState {
+        OwnershipTransferState::try_from(self.ownership_transfer_state)
+            .expect("Invalid serialized ownership transfer state")
+    }
+
+
+    pub fn is_ownership_transfer_in_progress(&self) -> bool {
+        self.ownership_transfer_state() != OwnershipTransferState::None
+    }
+
+    pub fn check_ownership_transfer_not_in_progress(&self) -> Result<()> {
+        if self.is_ownership_transfer_in_progress() {
+            xmsg!("Obligation ownership transfer in progress");
+            return err!(LendingError::ObligationOwnershipTransferInProgress);
+        }
+        Ok(())
+    }
+
+
+    pub fn is_ownership_transfer_in_initiated_state(&self) -> bool {
+        self.ownership_transfer_state() == OwnershipTransferState::Initiated
+    }
+
+
+    pub fn is_ownership_transfer_approved(&self) -> bool {
+        self.ownership_transfer_state() == OwnershipTransferState::Approved
+    }
+
+    pub fn check_ownership_transfer_in_initiated_state(&self) -> Result<()> {
+        if !self.is_ownership_transfer_in_initiated_state() {
+            xmsg!("Obligation ownership transfer not in initiated state");
+            return err!(LendingError::ObligationOwnershipTransferNotInInitiatedState);
+        }
+        Ok(())
+    }
+
+    pub fn check_ownership_transfer_approved(&self) -> Result<()> {
+        if !self.is_ownership_transfer_approved() {
+            xmsg!("Obligation ownership transfer not approved");
+            return err!(LendingError::ObligationOwnershipTransferNotApproved);
+        }
+        Ok(())
+    }
+
+
+
+
+    pub fn initiate_ownership_transfer(&mut self, pending_owner: Pubkey) -> Result<()> {
+       
+        if pending_owner == Pubkey::default() {
+            xmsg!("Pending owner cannot be the default pubkey");
+            return err!(LendingError::ObligationInvalidPendingOwner);
+        }
+
+       
+        if pending_owner == self.owner {
+            xmsg!("Pending owner cannot be the current owner");
+            return err!(LendingError::ObligationInvalidPendingOwner);
+        }
+
+        self.ownership_transfer_state = OwnershipTransferState::Initiated.into();
+        self.pending_owner = pending_owner;
+        Ok(())
+    }
+
+
+
+
+
+    pub fn approve_ownership_transfer(&mut self) -> Result<()> {
+        self.ownership_transfer_state = OwnershipTransferState::Approved.into();
+        Ok(())
+    }
+
+
+
+
+    pub fn accept_ownership(&mut self) -> Result<()> {
+        self.owner = self.pending_owner;
+        self.pending_owner = Pubkey::default();
+        self.ownership_transfer_state = OwnershipTransferState::None.into();
+        Ok(())
+    }
+
+
+
+
+    pub fn abort_ownership_transfer(&mut self) -> Result<()> {
+        self.pending_owner = Pubkey::default();
+        self.ownership_transfer_state = OwnershipTransferState::None.into();
+        Ok(())
     }
 }
 
 
 pub struct InitObligationParams {
 
-    pub current_slot: Slot,
+    pub clock: Clock,
 
     pub lending_market: Pubkey,
 
@@ -626,6 +815,11 @@ impl ObligationCollateral {
     pub fn is_active(&self) -> bool {
         self.deposit_reserve != Pubkey::default()
     }
+
+
+    pub fn market_value(&self) -> Fraction {
+        Fraction::from_bits(self.market_value_sf)
+    }
 }
 
 
@@ -646,7 +840,8 @@ pub struct ObligationLiquidity {
 
 
 
-    pub first_borrowed_at_timestamp: u64,
+
+    pub last_borrowed_at_timestamp: u64,
 
 
     pub borrowed_amount_sf: u128,
@@ -658,30 +853,38 @@ pub struct ObligationLiquidity {
 
     pub borrowed_amount_outside_elevation_groups: u64,
 
-   
 
 
     pub fixed_term_borrow_rollover_config: FixedTermBorrowRolloverConfig,
 
-    pub padding2: [u64; 5],
+
+
+
+
+
+
+
+
+
+
+    pub borrowed_amount_at_expiration: u64,
+
+    pub padding2: [u64; 4],
 }
 
 impl ObligationLiquidity {
 
-    pub fn new(
-        borrow_reserve: Pubkey,
-        cumulative_borrow_rate_bf: BigFraction,
-        first_borrowed_at_timestamp: u64,
-    ) -> Self {
+    pub fn new(borrow_reserve: Pubkey, cumulative_borrow_rate_bf: BigFraction) -> Self {
         Self {
             borrow_reserve,
             cumulative_borrow_rate_bsf: cumulative_borrow_rate_bf.into(),
-            first_borrowed_at_timestamp,
+            last_borrowed_at_timestamp: 0,
             borrowed_amount_sf: 0,
             market_value_sf: 0,
             borrow_factor_adjusted_market_value_sf: 0,
             borrowed_amount_outside_elevation_groups: 0,
             fixed_term_borrow_rollover_config: FixedTermBorrowRolloverConfig::default(),
+            borrowed_amount_at_expiration: 0,
             padding2: default_array(),
         }
     }
@@ -692,21 +895,14 @@ impl ObligationLiquidity {
     }
 
 
-    pub fn borrow(&mut self, borrow_amount: Fraction) {
+    pub fn borrow(&mut self, borrow_amount: Fraction, current_timestamp: u64) {
         self.borrowed_amount_sf = (self.borrowed_amount() + borrow_amount).to_bits();
+        self.last_borrowed_at_timestamp = current_timestamp;
     }
 
 
     pub fn accrue_interest(&mut self, new_cumulative_borrow_rate: BigFraction) -> Result<()> {
-       
-       
-
-       
-       
-       
-
         let former_cumulative_borrow_rate_bsf: U256 = U256(self.cumulative_borrow_rate_bsf.value);
-
         let new_cumulative_borrow_rate_bsf: U256 = new_cumulative_borrow_rate.0;
 
         match new_cumulative_borrow_rate_bsf.cmp(&former_cumulative_borrow_rate_bsf) {
@@ -716,17 +912,88 @@ impl ObligationLiquidity {
             }
             Ordering::Equal => {}
             Ordering::Greater => {
-                let borrowed_amount_sf_u256 = U256::from(self.borrowed_amount_sf)
-                    * new_cumulative_borrow_rate_bsf
-                    / former_cumulative_borrow_rate_bsf;
-                self.borrowed_amount_sf = borrowed_amount_sf_u256
-                    .try_into()
-                    .map_err(|_| error!(LendingError::MathOverflow))?;
+                self.borrowed_amount_sf = Self::calculate_amount_with_accrued_interest(
+                    self.borrowed_amount_sf,
+                    former_cumulative_borrow_rate_bsf,
+                    new_cumulative_borrow_rate_bsf,
+                )?;
                 self.cumulative_borrow_rate_bsf.value = new_cumulative_borrow_rate_bsf.0;
             }
         }
 
         Ok(())
+    }
+
+
+
+
+
+
+
+
+
+
+
+    pub fn capture_borrowed_amount_at_expiration(
+        &mut self,
+        reserve_config: &ReserveConfig,
+        timestamp: u64,
+    ) {
+        if self.borrowed_amount_at_expiration != 0 {
+            return;
+        }
+        if self
+            .get_secs_since_reserve_debt_term_end(reserve_config, timestamp)
+            .is_none()
+        {
+            return;
+        }
+        self.borrowed_amount_at_expiration = self.borrowed_amount().to_ceil();
+    }
+
+
+
+    fn calculate_amount_with_accrued_interest(
+        amount_sf: u128,
+        former_cumulative_borrow_rate_bsf: U256,
+        new_cumulative_borrow_rate_bsf: U256,
+    ) -> Result<u128> {
+       
+       
+       
+
+        let amount_sf_u256 = U256::from(amount_sf) * new_cumulative_borrow_rate_bsf
+            / former_cumulative_borrow_rate_bsf;
+        amount_sf_u256
+            .try_into()
+            .map_err(|_| error!(LendingError::MathOverflow))
+    }
+
+
+
+
+
+
+
+
+    fn calculate_interest_for_period(
+        &self,
+        amount: Fraction,
+        time_period: Fraction,
+        reserve: &Reserve,
+    ) -> Result<Fraction> {
+        let projected_duration = reserve.projected_accrual_duration(time_period)?;
+        let future_cumulative_borrow_rate_bsf =
+            reserve.calculate_future_cumulative_borrow_rate(projected_duration)?;
+
+        let amount_with_interest =
+            Fraction::from_bits(Self::calculate_amount_with_accrued_interest(
+                amount.to_bits(),
+                U256(self.cumulative_borrow_rate_bsf.value),
+                future_cumulative_borrow_rate_bsf.0,
+            )?);
+
+        Ok(amount_with_interest - amount)
     }
 
 
@@ -746,26 +1013,107 @@ impl ObligationLiquidity {
     }
 
 
+    pub fn borrowed_amount_at_expiration(&self) -> Fraction {
+        Fraction::from_num(self.borrowed_amount_at_expiration)
+    }
+
+
 
     pub fn get_secs_since_reserve_debt_term_end(
         &self,
         reserve_config: &ReserveConfig,
         timestamp: u64,
     ) -> Option<u64> {
+        timestamp.checked_sub(self.get_debt_term_end_timestamp(reserve_config)?)
+    }
+
+
+    pub fn get_debt_term_end_timestamp(&self, reserve_config: &ReserveConfig) -> Option<u64> {
         let Some(debt_term_seconds) = reserve_config.get_debt_term_seconds() else {
             return None;
         };
-        if self.first_borrowed_at_timestamp == 0 {
+        if self.last_borrowed_at_timestamp == 0 {
             xmsg!(
-                "Debt reserve has a debt term of {} seconds, but an Obligation did not track its first borrow timestamp; ignoring it",
+                "Debt reserve has a debt term of {} seconds, but an Obligation did not track its borrow timestamp; ignoring it",
                 debt_term_seconds,
             );
             return None;
         }
-        let debt_term_end_timestamp = self.first_borrowed_at_timestamp + debt_term_seconds;
-        timestamp.checked_sub(debt_term_end_timestamp)
+        Some(self.last_borrowed_at_timestamp + debt_term_seconds)
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+    pub fn calculate_early_repay_penalty(
+        &self,
+        reserve: &Reserve,
+        repay_amount: Fraction,
+        current_timestamp: u64,
+    ) -> Result<u64> {
+        if repay_amount > self.borrowed_amount() {
+            panic!("caller must cap repay_amount to borrowed_amount");
+        }
+        let penalty =
+            repay_amount * self.calculate_early_repay_penalty_rate(reserve, current_timestamp)?;
+        Ok(penalty.to_ceil())
+    }
+
+
+
+    pub fn calculate_early_repay_penalty_rate(
+        &self,
+        reserve: &Reserve,
+        current_timestamp: u64,
+    ) -> Result<Fraction> {
+        let Some(debt_term_seconds) = reserve.config.get_debt_term_seconds() else {
+            return Ok(Fraction::ZERO);
+        };
+
+        if self.last_borrowed_at_timestamp == 0 {
+            xmsg!(
+                "Debt reserve has a debt term of {} seconds, but an Obligation did not track its last borrow timestamp; ignoring it",
+                debt_term_seconds,
+            );
+            return Ok(Fraction::ZERO);
+        }
+
+        if self.borrowed_amount_sf == 0 {
+            return Ok(Fraction::ZERO);
+        }
+
+        let seconds_since_last_borrowed =
+            current_timestamp.saturating_sub(self.last_borrowed_at_timestamp);
+        if seconds_since_last_borrowed >= debt_term_seconds {
+            return Ok(Fraction::ZERO);
+        }
+
+        let remaining_secs = debt_term_seconds - seconds_since_last_borrowed;
+        let remaining_interest_rate = self.calculate_interest_for_period(
+            Fraction::ONE,
+            Fraction::from_num(remaining_secs),
+            reserve,
+        )?;
+
+        let penalty_pct = reserve
+            .config
+            .get_early_repay_penalty_remaining_interest_pct();
+
+        Ok(remaining_interest_rate * penalty_pct)
     }
 }
+
+
+
+
 
 
 
@@ -786,7 +1134,9 @@ pub struct FixedTermBorrowRolloverConfig {
 
 
 
+
     pub auto_rollover_enabled: u8,
+
 
 
 
@@ -797,7 +1147,27 @@ pub struct FixedTermBorrowRolloverConfig {
     pub open_term_allowed: u8,
 
 
-    pub alignment_padding: [u8; 2],
+
+
+
+
+
+
+
+
+    pub migration_to_fixed_enabled: u8,
+
+
+
+
+
+
+
+
+   
+   
+    pub fixed_term_rollover_window_duration_days: u8,
+
 
 
 
@@ -807,7 +1177,239 @@ pub struct FixedTermBorrowRolloverConfig {
 
 
 
+
+
+
+
+
+
     pub min_debt_term_seconds: u64,
+}
+
+impl FixedTermBorrowRolloverConfig {
+    pub fn is_auto_rollover_enabled(&self) -> bool {
+        self.auto_rollover_enabled != false as u8
+    }
+
+    pub fn is_migration_to_fixed_enabled(&self) -> bool {
+        self.migration_to_fixed_enabled != false as u8
+    }
+
+
+
+    pub fn is_compatible_with(&self, other: &Self) -> bool {
+       
+        let Self {
+            auto_rollover_enabled,
+            open_term_allowed,
+            migration_to_fixed_enabled,
+            fixed_term_rollover_window_duration_days: _,
+            max_borrow_rate_bps,
+            min_debt_term_seconds,
+        } = self;
+        auto_rollover_enabled == &other.auto_rollover_enabled
+            && open_term_allowed == &other.open_term_allowed
+            && migration_to_fixed_enabled == &other.migration_to_fixed_enabled
+            && max_borrow_rate_bps == &other.max_borrow_rate_bps
+            && min_debt_term_seconds == &other.min_debt_term_seconds
+    }
+
+
+
+    pub fn get_fixed_term_rollover_window_duration_seconds(&self) -> Option<u64> {
+        if self.fixed_term_rollover_window_duration_days == 0 {
+            return None;
+        }
+        Some(u64::from(self.fixed_term_rollover_window_duration_days) * SECONDS_PER_DAY)
+    }
+
+
+    pub fn reserve_constraint(&self) -> DebtReserveConstraint {
+        DebtReserveConstraint {
+            max_borrow_rate_bps: self.max_borrow_rate_bps,
+            min_debt_term_seconds: self.min_debt_term_seconds,
+        }
+    }
+
+
+
+    pub fn resolve_rollover_mode(
+        &self,
+        source_reserve_config: &ReserveConfig,
+        target_reserve_config: &ReserveConfig,
+        timestamp: u64,
+    ) -> Result<RolloverMode> {
+        if source_reserve_config.get_debt_term_seconds().is_some() {
+           
+            self.resolve_rollover_from_fixed_term_mode(target_reserve_config, timestamp)
+        } else {
+           
+            self.check_migration_to_fixed_term_possible(target_reserve_config, timestamp)?;
+            Ok(RolloverMode::FromOpenToFixedTerm)
+        }
+    }
+
+
+    fn resolve_rollover_from_fixed_term_mode(
+        &self,
+        target_reserve_config: &ReserveConfig,
+        timestamp: u64,
+    ) -> Result<RolloverMode> {
+       
+        if !self.is_auto_rollover_enabled() {
+            return err!(LendingError::ObligationBorrowRolloverNotEnabledByOwner);
+        }
+
+       
+        if target_reserve_config.get_debt_term_seconds().is_none() {
+            return if self.open_term_allowed == false as u8 {
+               
+                xmsg!("Owner did not allow rollover into open-term reserve");
+                err!(LendingError::ObligationBorrowRolloverTargetReserveMismatch)
+            } else {
+               
+                self.reserve_constraint()
+                    .check_maturity_satisfying(target_reserve_config, timestamp)?;
+                Ok(RolloverMode::FromFixedToOpenTerm)
+               
+               
+               
+               
+               
+               
+            };
+        }
+
+       
+        self.reserve_constraint()
+            .check_satisfying(target_reserve_config, timestamp)?;
+
+        Ok(RolloverMode::FromFixedToFixedTerm)
+    }
+
+
+    fn check_migration_to_fixed_term_possible(
+        &self,
+        target_reserve_config: &ReserveConfig,
+        now: u64,
+    ) -> Result<()> {
+       
+        if !self.is_migration_to_fixed_enabled() {
+            xmsg!("Migration to fixed-term is not enabled by owner");
+            return err!(LendingError::ObligationBorrowRolloverNotEnabledByOwner);
+        }
+
+       
+        if target_reserve_config.get_debt_term_seconds().is_none() {
+            xmsg!("Migration target must be a fixed-term reserve");
+            return err!(LendingError::ObligationBorrowRolloverTargetReserveMismatch);
+        }
+
+       
+        self.reserve_constraint()
+            .check_satisfying(target_reserve_config, now)?;
+
+        Ok(())
+    }
+}
+
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug, EnumString)]
+pub enum RolloverMode {
+    FromFixedToFixedTerm,
+    FromFixedToOpenTerm,
+    FromOpenToFixedTerm,
+}
+
+
+
+
+
+
+
+
+
+#[derive(
+    AnchorSerialize,
+    AnchorDeserialize,
+    TryFromPrimitive,
+    PartialEq,
+    Eq,
+    Clone,
+    Copy,
+    Debug,
+    EnumString,
+)]
+#[cfg_attr(feature = "serde", derive(EnumIter))]
+#[repr(u8)]
+pub enum UpdateObligationConfigMode {
+
+
+    FixedTermRolloverEnabled = 0,
+
+
+
+    FixedTermRolloverMaxBorrowRateBps = 1,
+
+
+
+    FixedTermRolloverMinDebtTermSeconds = 2,
+
+
+
+    FixedTermRolloverOpenTermAllowed = 3,
+
+
+
+    MigrationToFixedEnabled = 4,
+
+
+
+    FixedTermRolloverWindowDurationDays = 5,
+}
+
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ObligationConfigUpdateSubject {
+
+    Obligation,
+
+
+    Deposit(Pubkey),
+
+
+    Borrow(Pubkey),
+}
+
+impl ObligationConfigUpdateSubject {
+
+    pub fn resolve(
+        specific_deposit_reserve_address: Option<Pubkey>,
+        specific_borrow_reserve_address: Option<Pubkey>,
+    ) -> Result<Self> {
+        Ok(
+            match (
+                specific_deposit_reserve_address,
+                specific_borrow_reserve_address,
+            ) {
+                (Some(_), Some(_)) => {
+                    xmsg!("Cannot choose both a deposit and a borrow");
+                    return err!(LendingError::InvalidObligationConfigUpdateSubject);
+                }
+                (None, None) => Self::Obligation,
+                (Some(deposit), None) => Self::Deposit(deposit),
+                (None, Some(borrow)) => Self::Borrow(borrow),
+            },
+        )
+    }
+
+
+    pub fn borrow_reserve_address(&self) -> Result<Pubkey> {
+        let Self::Borrow(reserve_address) = self else {
+            return err!(LendingError::InvalidObligationConfigUpdateSubject);
+        };
+        Ok(*reserve_address)
+    }
 }
 
 
@@ -838,9 +1440,6 @@ pub struct ObligationOrder {
 
 
 
-
-
-
     pub opportunity_parameter_sf: u128,
 
 
@@ -850,7 +1449,9 @@ pub struct ObligationOrder {
 
 
 
+
     pub min_execution_bonus_bps: u16,
+
 
 
 
@@ -882,13 +1483,44 @@ pub struct ObligationOrder {
     pub opportunity_type: u8,
 
 
+    pub padding1: [u8; 2],
 
 
-    pub padding1: [u8; 10],
+
+
+    pub max_borrow_rate_bps: u32,
 
 
 
-    pub padding2: [u128; 5],
+
+
+
+
+
+
+
+
+
+
+    pub min_debt_term_seconds: u32,
+
+
+
+
+
+
+    pub debt_mint_address: Pubkey,
+
+
+
+
+
+
+    pub collateral_mint_address: Pubkey,
+
+
+
+    pub padding2: [u128; 1],
 }
 
 impl ObligationOrder {
@@ -914,6 +1546,81 @@ impl ObligationOrder {
 
 
 
+    pub fn condition(&self) -> OrderCondition {
+        let threshold = self.condition_threshold();
+        match self.condition_type() {
+            ConditionType::Never => OrderCondition::Never,
+            ConditionType::UserLtvAbove => OrderCondition::UserLtvAbove(threshold),
+            ConditionType::UserLtvBelow => OrderCondition::UserLtvBelow(threshold),
+            ConditionType::DebtCollPriceRatioAbove => {
+                OrderCondition::DebtCollPriceRatioAbove(threshold)
+            }
+            ConditionType::DebtCollPriceRatioBelow => {
+                OrderCondition::DebtCollPriceRatioBelow(threshold)
+            }
+            ConditionType::Always => OrderCondition::Always,
+            ConditionType::LiquidationLtvCloserThan => {
+                OrderCondition::LiquidationLtvCloserThan(threshold)
+            }
+        }
+    }
+
+
+
+    pub fn opportunity(&self) -> OrderOpportunity {
+        let parameter = self.opportunity_parameter();
+        match self.opportunity_type() {
+            OpportunityType::DeleverageDebtAmount => {
+                OrderOpportunity::Deleverage(OrderSize::DebtAmount(parameter))
+            }
+        }
+    }
+
+
+
+
+
+
+
+    pub fn check_expected_opportunity_type(
+        &self,
+        expected_opportunity_type: OpportunityType,
+    ) -> Result<()> {
+        if self.opportunity_type() != expected_opportunity_type {
+            xmsg!(
+                "Order's opportunity type {:?} does not match the expected {:?}",
+                self.opportunity_type(),
+                expected_opportunity_type
+            );
+            return err!(LendingError::ObligationOrderOpportunityTypeMismatch);
+        }
+        Ok(())
+    }
+
+
+    pub fn check_reserve_requirements(
+        &self,
+        debt_reserve: &Reserve,
+        collateral_reserve: &Reserve,
+        timestamp: u64,
+    ) -> Result<()> {
+       
+        if !Self::reserve_mint_accepted(self.collateral_mint_address, collateral_reserve) {
+            return err!(LendingError::ObligationOrderCollateralMintMismatch);
+        }
+       
+        if !Self::reserve_mint_accepted(self.debt_mint_address, debt_reserve) {
+            return err!(LendingError::ObligationOrderDebtMintMismatch);
+        }
+       
+        if let Some(reserve_constraint) = self.reserve_constraint() {
+            reserve_constraint.check_satisfying(&debt_reserve.config, timestamp)?;
+        }
+        Ok(())
+    }
+
+
+
 
 
 
@@ -935,48 +1642,38 @@ impl ObligationOrder {
     }
 
 
-    pub fn consume(&mut self, debt_repay_amount: u64) {
+
+
+
+    pub fn consume(&mut self, debt_amount: u64) -> Option<Fraction> {
+        self.consume_fraction(Fraction::from_num(debt_amount))
+    }
+
+
+
+
+    pub fn consume_fully(&mut self) -> Option<Fraction> {
+        self.consume_fraction(Fraction::MAX)
+    }
+
+    fn consume_fraction(&mut self, debt_amount: Fraction) -> Option<Fraction> {
         match self.opportunity_type() {
-            OpportunityType::DeleverageSingleDebtAmount => {
-                self.use_deleverage_single_debt_amount_opportunity(debt_repay_amount);
-            }
-            OpportunityType::DeleverageAllDebt => {
-                xmsg!("An opportunity to liquidate all debt was used by liquidator repaying amount {} (order unaffected)", debt_repay_amount);
+            OpportunityType::DeleverageDebtAmount => {
+                Some(self.use_debt_amount_opportunity("repay", debt_amount))
             }
         }
     }
 
 
-    pub fn condition_to_display(&self) -> impl Display {
-        match self.condition_type() {
-            ConditionType::Never => "<inactive>".to_string(),
-            ConditionType::UserLtvAbove => format!("LTV > {}", self.condition_threshold()),
-            ConditionType::UserLtvBelow => format!("LTV < {}", self.condition_threshold()),
-            ConditionType::DebtCollPriceRatioAbove => format!(
-                "ratio of (debt token price / collateral token price) > {}",
-                self.condition_threshold()
-            ),
-            ConditionType::DebtCollPriceRatioBelow => format!(
-                "ratio of (debt token price / collateral token price) < {}",
-                self.condition_threshold()
-            ),
-            ConditionType::Always => "<unconditional>".to_string(),
-            ConditionType::LiquidationLtvCloserThan => format!(
-                "LTV closer than {} to liquidation",
-                self.condition_threshold()
-            ),
-        }
-    }
 
-
-    pub fn opportunity_to_display(&self) -> impl Display {
-        match self.opportunity_type() {
-            OpportunityType::DeleverageSingleDebtAmount => format!(
-                "repay amount {} of single debt",
-                self.opportunity_parameter()
-            ),
-            OpportunityType::DeleverageAllDebt => "repay all debt".to_string(),
+    fn reserve_constraint(&self) -> Option<DebtReserveConstraint> {
+        if self.max_borrow_rate_bps == 0 {
+            return None;
         }
+        Some(DebtReserveConstraint {
+            max_borrow_rate_bps: self.max_borrow_rate_bps,
+            min_debt_term_seconds: u64::from(self.min_debt_term_seconds),
+        })
     }
 
 
@@ -986,19 +1683,38 @@ impl ObligationOrder {
 
 
 
-    fn use_deleverage_single_debt_amount_opportunity(&mut self, debt_repay_amount: u64) {
-        let liquidatable_debt_amount = self.opportunity_parameter();
-        let updated_liquidatable_debt_amount =
-            liquidatable_debt_amount.saturating_sub(Fraction::from_num(debt_repay_amount));
 
-        if updated_liquidatable_debt_amount.is_zero() {
-            xmsg!("An opportunity to liquidate {} of single debt was fully used by liquidator repaying amount {} (order cleared)", liquidatable_debt_amount, debt_repay_amount);
+
+
+    fn use_debt_amount_opportunity(
+        &mut self,
+        description: &str,
+        debt_amount: Fraction,
+    ) -> Fraction {
+        let size = self.opportunity_parameter();
+        let updated_size = size.saturating_sub(debt_amount);
+
+        if updated_size.is_zero() {
+            xmsg!(
+                "An opportunity to {} {} of debt token {} was fully used by executor - order cleared",
+                description,
+                size.to_display(),
+                self.debt_mint_address
+            );
             *self = ObligationOrder::default();
-            return;
+        } else {
+            xmsg!(
+                "An opportunity to {} {} of debt token {} was partially used by executor (amount {}) - {} left on the order",
+                description,
+                size.to_display(),
+                self.debt_mint_address,
+                debt_amount.to_display(),
+                updated_size
+            );
+            self.opportunity_parameter_sf = updated_size.to_bits();
         }
 
-        xmsg!("An opportunity to liquidate {} of single debt was partially used by liquidator repaying amount {} ({} left on the order)", liquidatable_debt_amount, debt_repay_amount, updated_liquidatable_debt_amount);
-        self.opportunity_parameter_sf = updated_liquidatable_debt_amount.to_bits();
+        updated_size
     }
 
 
@@ -1006,7 +1722,18 @@ impl ObligationOrder {
     pub fn is_active(&self) -> bool {
         self.condition_type != 0
     }
+
+
+    fn reserve_mint_accepted(chosen_mint: Pubkey, reserve: &Reserve) -> bool {
+        chosen_mint == Pubkey::default() || chosen_mint == reserve.liquidity.mint_pubkey
+    }
 }
+
+
+
+
+
+
 
 
 
@@ -1065,7 +1792,26 @@ pub struct BorrowOrder {
     pub active: u8,
 
 
-    pub padding1: [u8; 3],
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    pub enable_auto_rollover_on_filled_borrows: u8,
+
+
+    pub padding1: [u8; 2],
 
 
     pub end_padding: [u64; 5],
@@ -1073,11 +1819,11 @@ pub struct BorrowOrder {
 
 impl BorrowOrder {
 
-    pub fn get_min_debt_term_seconds(&self) -> Option<u64> {
-        if self.min_debt_term_seconds == 0 {
-            return None;
+    pub fn reserve_constraint(&self) -> DebtReserveConstraint {
+        DebtReserveConstraint {
+            max_borrow_rate_bps: self.max_borrow_rate_bps,
+            min_debt_term_seconds: self.min_debt_term_seconds,
         }
-        Some(self.min_debt_term_seconds)
     }
 
 
@@ -1089,6 +1835,27 @@ impl BorrowOrder {
             );
             *self = Default::default();
         }
+    }
+
+
+
+
+
+
+
+
+    pub fn get_rollover_config_for_filled_borrow(&self) -> Option<FixedTermBorrowRolloverConfig> {
+        if self.enable_auto_rollover_on_filled_borrows == false as u8 {
+            return None;
+        }
+        Some(FixedTermBorrowRolloverConfig {
+            auto_rollover_enabled: true as u8,
+            open_term_allowed: true as u8,
+            migration_to_fixed_enabled: (self.min_debt_term_seconds != 0) as u8,
+            max_borrow_rate_bps: self.max_borrow_rate_bps,
+            min_debt_term_seconds: self.min_debt_term_seconds,
+            fixed_term_rollover_window_duration_days: 0,
+        })
     }
 }
 
@@ -1102,5 +1869,87 @@ pub struct BorrowOrderConfig {
     pub max_borrow_rate_bps: u32,
     pub min_debt_term_seconds: u64,
     pub fillable_until_timestamp: u64,
+    pub enable_auto_rollover_on_filled_borrows: u8,
+}
+
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebtReserveConstraint {
+    pub max_borrow_rate_bps: u32,
+    pub min_debt_term_seconds: u64,
+}
+
+impl DebtReserveConstraint {
+
+    pub fn check_satisfying(&self, reserve_config: &ReserveConfig, timestamp: u64) -> Result<()> {
+       
+        let reserve_max_rate = reserve_config.max_borrow_rate_bps();
+        if reserve_max_rate > self.max_borrow_rate_bps {
+            xmsg!(
+                "Reserve max borrow rate {} bps exceeds the owner's accepted maximum {} bps",
+                reserve_max_rate,
+                self.max_borrow_rate_bps,
+            );
+            return err!(LendingError::DebtReserveMaxBorrowRateExceeded);
+        }
+
+       
+        let min_debt_term_seconds = self.min_debt_term_seconds();
+        let reserve_debt_term_seconds = reserve_config.get_debt_term_seconds();
+        if !is_term_satisfied(min_debt_term_seconds, reserve_debt_term_seconds) {
+            xmsg!(
+                "Reserve debt term of {:?} seconds does not satisfy the owner's minimum {:?}",
+                reserve_debt_term_seconds,
+                min_debt_term_seconds,
+            );
+            return err!(LendingError::DebtReserveMinDebtTermInsufficient);
+        }
+
+       
+        self.check_maturity_satisfying(reserve_config, timestamp)?;
+
+        Ok(())
+    }
+
+
+
+    pub fn check_maturity_satisfying(
+        &self,
+        reserve_config: &ReserveConfig,
+        timestamp: u64,
+    ) -> Result<()> {
+        let min_debt_term_seconds = self.min_debt_term_seconds();
+        let seconds_until_maturity = reserve_config
+            .get_debt_maturity_timestamp()
+            .map(|maturity_timstamp| maturity_timstamp.saturating_sub(timestamp));
+        if !is_term_satisfied(min_debt_term_seconds, seconds_until_maturity) {
+            xmsg!(
+                "Reserve debt maturity timestamp leaves only {:?} seconds, which does not satisfy the owner's minimum {:?}",
+                seconds_until_maturity,
+                min_debt_term_seconds,
+            );
+            return err!(LendingError::DebtReserveMinDebtTermInsufficient);
+        }
+
+        Ok(())
+    }
+
+    fn min_debt_term_seconds(&self) -> Option<u64> {
+        if self.min_debt_term_seconds == 0 {
+            return None;
+        }
+        Some(self.min_debt_term_seconds)
+    }
+}
+
+
+
+fn is_term_satisfied(min_requested_seconds: Option<u64>, max_offered_seconds: Option<u64>) -> bool {
+    match (min_requested_seconds, max_offered_seconds) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(_), None) => true,
+        (Some(min_requested), Some(max_offered)) => min_requested <= max_offered,
+    }
 }
 

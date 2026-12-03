@@ -1,42 +1,73 @@
 use anchor_lang::{
     accounts::account_loader::AccountLoader,
     err, error,
-    prelude::{msg, Context, Pubkey},
-    require, require_eq, require_gte, Key, Result, ToAccountInfo,
+    prelude::{AccountInfo, Context, InterfaceAccount, Pubkey},
+    require, require_eq, require_gt, require_gte, Key, Result, ToAccountInfo,
 };
+use anchor_spl::token_interface::{self, TokenAccount};
 
 use crate::{
+    fraction::Fraction,
     handlers::*,
+    lending_market::ix_utils,
     state::{
         DepositObligationCollateralAccounts, RedeemReserveCollateralAccounts,
         WithdrawObligationCollateralAccounts,
         WithdrawObligationCollateralAndRedeemReserveCollateralAccounts,
     },
     utils::{
-        constraints, seeds::BASE_SEED_REFERRER_TOKEN_STATE, FatAccountLoader, PROGRAM_VERSION,
+        constraints, consts::COMPUTE_BUDGET_PROGRAM_ID, seeds::BASE_SEED_REFERRER_TOKEN_STATE,
+        FatAccountLoader, PROGRAM_VERSION,
     },
-    LendingAction, LendingError, Obligation, ReferrerTokenState, Reserve, ReserveStatus,
+    xmsg, ExecuteObligationOrderResult, FixedTermRolloverResult, LendingAction, LendingError,
+    Obligation, ReferrerTokenState, Reserve, ReserveStatus,
 };
+
+pub fn check_reserve_emergency_mode(reserve: &Reserve) -> Result<()> {
+    if reserve.config.is_emergency_mode() {
+        xmsg!("Reserve is in emergency mode");
+        return err!(LendingError::ReserveEmergencyMode);
+    }
+    Ok(())
+}
+
+pub fn check_reserve_status_and_version(reserve: &Reserve) -> Result<()> {
+    check_reserve_status(reserve)?;
+    check_reserve_version(reserve)?;
+    Ok(())
+}
+
+pub fn check_reserve_status(reserve: &Reserve) -> Result<()> {
+    if reserve.config.status() == ReserveStatus::Obsolete {
+        xmsg!("Reserve is obsolete");
+        return err!(LendingError::ReserveObsolete);
+    }
+    Ok(())
+}
+
+
+
+
+pub fn check_reserve_version(reserve: &Reserve) -> Result<()> {
+    if reserve.version != PROGRAM_VERSION as u64 {
+        xmsg!("Reserve version does not match the program version");
+        return err!(LendingError::ReserveDeprecated);
+    }
+    Ok(())
+}
 
 pub fn borrow_obligation_liquidity_checks(accounts: &BorrowObligationLiquidity) -> Result<()> {
     let borrow_reserve = &accounts.borrow_reserve.load()?;
 
     if borrow_reserve.liquidity.supply_vault == accounts.user_destination_liquidity.key() {
-        msg!(
+        xmsg!(
             "Borrow reserve liquidity supply cannot be used as the destination liquidity provided"
         );
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if borrow_reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if borrow_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_status_and_version(borrow_reserve)?;
+    check_reserve_emergency_mode(borrow_reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.borrow_reserve_liquidity_mint.to_account_info(),
@@ -46,25 +77,86 @@ pub fn borrow_obligation_liquidity_checks(accounts: &BorrowObligationLiquidity) 
     Ok(())
 }
 
+pub fn rollover_fixed_term_borrow_checks(accounts: &RolloverAccounts) -> Result<()> {
+    let source_borrow_reserve = &accounts.source_borrow_reserve.load()?;
+    check_reserve_status_and_version(source_borrow_reserve)?;
+    check_reserve_emergency_mode(source_borrow_reserve)?;
+
+    let target_borrow_reserve = &accounts.target_borrow_reserve.load()?;
+    check_reserve_status_and_version(target_borrow_reserve)?;
+    check_reserve_emergency_mode(target_borrow_reserve)?;
+
+   
+    if accounts.source_borrow_reserve.key() != accounts.target_borrow_reserve.key() {
+       
+        constraints::token_2022::check_only_supported_extensions_on_liquidity_mint(
+            &accounts.liquidity_mint.to_account_info(),
+        )?;
+       
+    }
+
+    Ok(())
+}
+
+pub fn execute_obligation_order_checks(accounts: &ExecuteObligationOrderAccounts) -> Result<()> {
+    let debt_reserve = &accounts.debt_reserve.load()?;
+    let collateral_reserve = &accounts.collateral_reserve.load()?;
+
+    if debt_reserve.liquidity.supply_vault == accounts.executor_debt_liquidity_ta.key() {
+        xmsg!("Debt reserve liquidity supply cannot be used as the executor debt account");
+        return err!(LendingError::InvalidAccountInput);
+    }
+    if collateral_reserve.liquidity.supply_vault == accounts.executor_debt_liquidity_ta.key() {
+        xmsg!("Collateral reserve liquidity supply cannot be used as the executor debt account");
+        return err!(LendingError::InvalidAccountInput);
+    }
+    if collateral_reserve.collateral.supply_vault == accounts.executor_collateral_ctoken_ta.key() {
+        xmsg!("Collateral reserve cToken supply cannot be used as the executor cToken account");
+        return err!(LendingError::InvalidAccountInput);
+    }
+    if collateral_reserve.liquidity.supply_vault == accounts.executor_collateral_liquidity_ta.key()
+    {
+        xmsg!(
+            "Collateral reserve liquidity supply cannot be used as the executor liquidity destination"
+        );
+        return err!(LendingError::InvalidAccountInput);
+    }
+    if accounts.debt_reserve.key() == accounts.collateral_reserve.key() {
+        xmsg!("Cannot execute order against the same debt and collateral reserve");
+        return err!(LendingError::InvalidAccountInput);
+    }
+
+   
+    check_reserve_version(debt_reserve)?;
+    check_reserve_version(collateral_reserve)?;
+
+    check_reserve_emergency_mode(debt_reserve)?;
+    check_reserve_emergency_mode(collateral_reserve)?;
+
+    constraints::token_2022::check_only_supported_liquidity_token_extensions(
+        &accounts.debt_reserve_liquidity_mint.to_account_info(),
+        &accounts.executor_debt_liquidity_ta.to_account_info(),
+    )?;
+    constraints::token_2022::check_only_supported_liquidity_token_extensions(
+        &accounts.collateral_reserve_liquidity_mint.to_account_info(),
+        &accounts.executor_collateral_liquidity_ta.to_account_info(),
+    )?;
+
+    Ok(())
+}
+
 pub fn enqueue_to_withdraw_checks(accounts: &EnqueueToWithdraw) -> Result<()> {
     let withdraw_reserve = &accounts.reserve.load()?;
 
     if withdraw_reserve.liquidity.supply_vault == accounts.user_destination_liquidity_ta.key() {
-        msg!(
+        xmsg!(
             "Withdraw reserve liquidity supply cannot be used as the destination liquidity account"
         );
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if withdraw_reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_status_and_version(withdraw_reserve)?;
+    check_reserve_emergency_mode(withdraw_reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.reserve_liquidity_mint.to_account_info(),
@@ -78,16 +170,15 @@ pub fn withdraw_queued_liquidity_checks(accounts: &WithdrawQueuedLiquidity) -> R
     let withdraw_reserve = &accounts.reserve.load()?;
 
     if withdraw_reserve.liquidity.supply_vault == accounts.user_destination_liquidity.key() {
-        msg!(
+        xmsg!(
             "Withdraw reserve liquidity supply cannot be used as the destination liquidity account"
         );
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(withdraw_reserve)?;
+
+    check_reserve_version(withdraw_reserve)?;
 
    
 
@@ -99,13 +190,11 @@ pub fn recover_invalid_ticket_collateral_checks(
 ) -> Result<()> {
     let withdraw_reserve = &accounts.reserve.load()?;
 
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_version(withdraw_reserve)?;
+
+    check_reserve_emergency_mode(withdraw_reserve)?;
 
    
-
     Ok(())
 }
 
@@ -115,19 +204,12 @@ pub fn deposit_obligation_collateral_checks(
     let deposit_reserve = &accounts.deposit_reserve.load()?;
 
     if deposit_reserve.collateral.supply_vault == accounts.user_source_collateral.key() {
-        msg!("Deposit reserve collateral supply cannot be used as the source collateral provided");
+        xmsg!("Deposit reserve collateral supply cannot be used as the source collateral provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if deposit_reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if deposit_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_status_and_version(deposit_reserve)?;
+    check_reserve_emergency_mode(deposit_reserve)?;
 
     Ok(())
 }
@@ -135,26 +217,19 @@ pub fn deposit_obligation_collateral_checks(
 pub fn deposit_reserve_liquidity_checks(
     accounts: &crate::state::nested_accounts::DepositReserveLiquidityAccounts,
 ) -> Result<()> {
-    let reserve = accounts.reserve.load()?;
+    let reserve = &accounts.reserve.load()?;
 
     if reserve.liquidity.supply_vault == accounts.user_source_liquidity.key() {
-        msg!("Reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
     if reserve.collateral.supply_vault == accounts.user_destination_collateral.key() {
-        msg!("Reserve collateral supply cannot be used as the destination collateral provided");
+        xmsg!("Reserve collateral supply cannot be used as the destination collateral provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_status_and_version(reserve)?;
+    check_reserve_emergency_mode(reserve)?;
 
     require!(
         !reserve.config.is_ctoken_usage_blocked(),
@@ -172,22 +247,15 @@ pub fn deposit_reserve_liquidity_checks(
 pub fn deposit_reserve_liquidity_and_obligation_collateral_checks(
     accounts: &crate::state::nested_accounts::DepositReserveLiquidityAndObligationCollateralAccounts,
 ) -> Result<()> {
-    let reserve = accounts.reserve.load()?;
+    let reserve = &accounts.reserve.load()?;
 
     if reserve.liquidity.supply_vault == accounts.user_source_liquidity.key() {
-        msg!("Reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_status_and_version(reserve)?;
+    check_reserve_emergency_mode(reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.reserve_liquidity_mint.to_account_info(),
@@ -204,34 +272,32 @@ pub fn liquidate_obligation_checks(
     let withdraw_reserve = accounts.withdraw_reserve.load()?;
 
     if repay_reserve.liquidity.supply_vault == accounts.user_source_liquidity.key() {
-        msg!("Repay reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Repay reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
     if repay_reserve.collateral.supply_vault == accounts.user_destination_collateral.key() {
-        msg!(
+        xmsg!(
             "Repay reserve collateral supply cannot be used as the destination collateral provided"
         );
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if repay_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Withdraw reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(&repay_reserve)?;
+
+    check_reserve_version(&repay_reserve)?;
 
     if withdraw_reserve.liquidity.supply_vault == accounts.user_source_liquidity.key() {
-        msg!("Withdraw reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Withdraw reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
     if withdraw_reserve.collateral.supply_vault == accounts.user_destination_collateral.key() {
-        msg!("Withdraw reserve collateral supply cannot be used as the destination collateral provided");
+        xmsg!("Withdraw reserve collateral supply cannot be used as the destination collateral provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Withdraw reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(&withdraw_reserve)?;
+
+    check_reserve_version(&withdraw_reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.repay_reserve_liquidity_mint.to_account_info(),
@@ -250,19 +316,18 @@ pub fn redeem_reserve_collateral_checks(accounts: &RedeemReserveCollateralAccoun
     let reserve = &accounts.reserve.load()?;
 
     if reserve.collateral.supply_vault == accounts.user_source_collateral.key() {
-        msg!("Reserve collateral supply cannot be used as the source collateral provided");
+        xmsg!("Reserve collateral supply cannot be used as the source collateral provided");
         return err!(LendingError::InvalidAccountInput);
     }
    
     if reserve.liquidity.supply_vault == accounts.user_destination_liquidity.key() {
-        msg!("Reserve liquidity supply cannot be used as the destination liquidity provided");
+        xmsg!("Reserve liquidity supply cannot be used as the destination liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(reserve)?;
+
+    check_reserve_version(reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.reserve_liquidity_mint.to_account_info(),
@@ -277,13 +342,12 @@ pub fn withdraw_obligation_collateral_and_redeem_reserve_collateral_checks(
 ) -> Result<()> {
     let withdraw_reserve = accounts.withdraw_reserve.load()?;
 
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(&withdraw_reserve)?;
+
+    check_reserve_version(&withdraw_reserve)?;
 
     if withdraw_reserve.liquidity.supply_vault == accounts.user_destination_liquidity.key() {
-        msg!("Reserve liquidity supply cannot be used as the destination liquidity provided");
+        xmsg!("Reserve liquidity supply cannot be used as the destination liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
@@ -299,14 +363,13 @@ pub fn repay_obligation_liquidity_checks(accounts: &RepayObligationLiquidity) ->
     let repay_reserve = accounts.repay_reserve.load()?;
 
     if repay_reserve.liquidity.supply_vault == accounts.user_source_liquidity.key() {
-        msg!("Repay reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Repay reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if repay_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(&repay_reserve)?;
+
+    check_reserve_version(&repay_reserve)?;
 
     constraints::token_2022::check_only_supported_liquidity_token_extensions(
         &accounts.reserve_liquidity_mint.to_account_info(),
@@ -321,13 +384,12 @@ pub fn withdraw_obligation_collateral_checks(
 ) -> Result<()> {
     let withdraw_reserve = accounts.withdraw_reserve.load()?;
 
-    if withdraw_reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    check_reserve_emergency_mode(&withdraw_reserve)?;
+
+    check_reserve_version(&withdraw_reserve)?;
    
     if withdraw_reserve.collateral.supply_vault == accounts.user_destination_collateral.key() {
-        msg!("Withdraw reserve collateral supply cannot be used as the destination collateral provided");
+        xmsg!("Withdraw reserve collateral supply cannot be used as the destination collateral provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
@@ -343,25 +405,19 @@ pub fn flash_borrow_reserve_liquidity_checks(
 ) -> Result<()> {
     let reserve = ctx.accounts.reserve.load()?;
 
+    check_reserve_emergency_mode(&reserve)?;
+
     if reserve.liquidity.supply_vault == ctx.accounts.user_destination_liquidity.key() {
-        msg!(
+        xmsg!(
             "Borrow reserve liquidity supply cannot be used as the destination liquidity provided"
         );
         return err!(LendingError::InvalidAccountInput);
     }
 
-    if reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
-
-    if reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is obsolete");
-        return err!(LendingError::ReserveObsolete);
-    }
+    check_reserve_status_and_version(&reserve)?;
 
     if reserve.config.fees.flash_loan_fee_sf == u64::MAX {
-        msg!("Flash loans are disabled for this reserve");
+        xmsg!("Flash loans are disabled for this reserve");
         return err!(LendingError::FlashLoansDisabled);
     }
 
@@ -379,8 +435,10 @@ pub fn flash_repay_reserve_liquidity_checks(
 ) -> Result<()> {
     let reserve = ctx.accounts.reserve.load()?;
 
+    check_reserve_emergency_mode(&reserve)?;
+
     if reserve.liquidity.supply_vault == ctx.accounts.user_source_liquidity.key() {
-        msg!("Reserve liquidity supply cannot be used as the source liquidity provided");
+        xmsg!("Reserve liquidity supply cannot be used as the source liquidity provided");
         return err!(LendingError::InvalidAccountInput);
     }
 
@@ -396,23 +454,18 @@ pub fn refresh_obligation_farms_for_reserve_checks(
         let obligation = obligation_account.load()?;
 
         if obligation.lending_market != accounts.lending_market.key() {
-            msg!("Obligation lending market does not match the lending market provided");
+            xmsg!("Obligation lending market does not match the lending market provided");
             return Err(error!(LendingError::InvalidAccountInput)
                 .with_pubkeys((obligation.lending_market, accounts.lending_market.key())));
         }
     }
 
-    let reserve = accounts.reserve.load()?;
-
-    if reserve.config.status() == ReserveStatus::Obsolete {
-        msg!("Reserve is not active");
-        return err!(LendingError::ReserveObsolete);
-    }
-
-    if reserve.version != PROGRAM_VERSION as u64 {
-        msg!("Reserve version does not match the program version");
-        return err!(LendingError::ReserveDeprecated);
-    }
+    let reserve = &accounts.reserve.load()?;
+   
+   
+   
+   
+    check_reserve_status(reserve)?;
 
     Ok(())
 }
@@ -481,6 +534,63 @@ pub fn post_transfer_vault_balance_liquidity_reserve_checks(
             );
         }
     }
+
+    Ok(())
+}
+
+
+
+
+
+
+pub fn topup_reserve_rewards_checks(accounts: &TopupReserveRewards) -> Result<()> {
+    let reserve = &accounts.reserve.load()?;
+
+    if reserve.liquidity.supply_vault == accounts.source_liquidity.key() {
+        xmsg!("Reserve liquidity supply cannot be used as the source liquidity provided");
+        return err!(LendingError::InvalidAccountInput);
+    }
+
+    check_reserve_status_and_version(reserve)?;
+    check_reserve_emergency_mode(reserve)?;
+
+    constraints::token_2022::check_only_supported_liquidity_token_extensions(
+        &accounts.reserve_liquidity_mint.to_account_info(),
+        &accounts.source_liquidity.to_account_info(),
+    )?;
+
+    Ok(())
+}
+
+
+
+
+
+
+pub fn post_transfer_vault_balance_rewards_deposit_checks(
+    initial_reserve_vault_balance: u64,
+    final_reserve_vault_balance: u64,
+    initial_rewards_amount_available: u64,
+    final_rewards_amount_available: u64,
+    initial_total_available_amount: u64,
+    final_total_available_amount: u64,
+    amount_transferred: u64,
+) -> anchor_lang::Result<()> {
+    require_eq!(
+        initial_reserve_vault_balance + amount_transferred,
+        final_reserve_vault_balance,
+        LendingError::ReserveVaultBalanceMismatch,
+    );
+    require_eq!(
+        initial_rewards_amount_available + amount_transferred,
+        final_rewards_amount_available,
+        LendingError::ReserveAccountingMismatch,
+    );
+    require_eq!(
+        initial_total_available_amount,
+        final_total_available_amount,
+        LendingError::ReserveAccountingMismatch,
+    );
 
     Ok(())
 }
@@ -575,12 +685,234 @@ pub fn post_ticket_collateral_recovery_owner_queued_collateral_vault_balance_che
     Ok(())
 }
 
+pub fn cancel_withdraw_ticket_checks(accounts: &CancelWithdrawTicket) -> Result<()> {
+    let reserve = &accounts.reserve.load()?;
+
+    check_reserve_version(reserve)?;
+
+    check_reserve_emergency_mode(reserve)?;
+
+    Ok(())
+}
+
+pub fn post_cancel_withdraw_ticket_balance_checks(
+    final_owner_queued_collateral_vault_balance: u64,
+    final_user_destination_collateral_balance: u64,
+    final_queued_collateral: u64,
+    initial_owner_queued_collateral_vault_balance: u64,
+    initial_user_destination_collateral_balance: u64,
+    initial_queued_collateral: u64,
+    amount_transferred: u64,
+) -> Result<()> {
+   
+    require_eq!(
+        initial_owner_queued_collateral_vault_balance - amount_transferred,
+        final_owner_queued_collateral_vault_balance,
+        LendingError::ReserveVaultBalanceMismatch,
+    );
+
+   
+    require_eq!(
+        initial_user_destination_collateral_balance + amount_transferred,
+        final_user_destination_collateral_balance,
+        LendingError::UserTokenBalanceMismatch,
+    );
+
+   
+    require_eq!(
+        initial_queued_collateral - amount_transferred,
+        final_queued_collateral,
+        LendingError::ReserveAccountingMismatch,
+    );
+
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReserveAccountingAndBalance {
+
+    pub total_available_liquidity_amount: u64,
+
+    pub borrowed_amount: Fraction,
+
+    pub vault_balance: u64,
+}
+
+
+pub fn capture_reserve_accounting_and_balance(
+    reserve: &Reserve,
+    reserve_liquidity_vault: &InterfaceAccount<TokenAccount>,
+) -> Result<ReserveAccountingAndBalance> {
+    Ok(ReserveAccountingAndBalance {
+        total_available_liquidity_amount: reserve.total_available_liquidity_amount(),
+        borrowed_amount: reserve.liquidity.total_borrow(),
+        vault_balance: token_interface::accessor::amount(
+            &reserve_liquidity_vault.to_account_info(),
+        )?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ObligationRolloverAccounting {
+    pub source_reserve_borrowed_amount: Fraction,
+    pub target_reserve_borrowed_amount: Fraction,
+}
+
+pub fn rollover_fixed_term_borrow_into_same_reserve_post_checks(
+    reserve_before: ReserveAccountingAndBalance,
+    obligation_before: ObligationRolloverAccounting,
+    reserve_after: ReserveAccountingAndBalance,
+    obligation_after: ObligationRolloverAccounting,
+) -> Result<()> {
+   
+    require_eq!(
+        reserve_before.total_available_liquidity_amount,
+        reserve_after.total_available_liquidity_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+    require_eq!(
+        reserve_before.borrowed_amount,
+        reserve_after.borrowed_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+
+   
+    require_eq!(
+        reserve_before.vault_balance,
+        reserve_after.vault_balance,
+        LendingError::ReserveVaultBalanceMismatch,
+    );
+
+   
+    require_eq!(
+        obligation_before.source_reserve_borrowed_amount,
+        obligation_after.source_reserve_borrowed_amount,
+        LendingError::ObligationAccountingMismatch,
+    );
+    require_eq!(
+        obligation_before.target_reserve_borrowed_amount,
+        obligation_after.target_reserve_borrowed_amount,
+        LendingError::ObligationAccountingMismatch,
+    );
+
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RolloverAccountingAndBalances {
+    pub source_reserve: ReserveAccountingAndBalance,
+    pub target_reserve: ReserveAccountingAndBalance,
+    pub obligation: ObligationRolloverAccounting,
+}
+
+pub fn rollover_fixed_term_borrow_into_different_reserve_post_checks(
+    before: RolloverAccountingAndBalances,
+    after: RolloverAccountingAndBalances,
+    rollover_result: FixedTermRolloverResult,
+) -> Result<()> {
+    let FixedTermRolloverResult {
+        repaid_amount,
+        borrowed_amount,
+        tokens_to_transfer_over,
+    } = rollover_result;
+
+   
+    require_gte!(
+        borrowed_amount,
+        repaid_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+    require_gt!(
+        Fraction::ONE,
+        borrowed_amount - repaid_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+
+   
+    require_eq!(
+        before.source_reserve.borrowed_amount - repaid_amount,
+        after.source_reserve.borrowed_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+    require_eq!(
+        before.source_reserve.total_available_liquidity_amount + tokens_to_transfer_over,
+        after.source_reserve.total_available_liquidity_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+   
+    require_eq!(
+        before.source_reserve.vault_balance + tokens_to_transfer_over,
+        after.source_reserve.vault_balance,
+        LendingError::ReserveVaultBalanceMismatch,
+    );
+
+   
+    require_eq!(
+        before.target_reserve.borrowed_amount + borrowed_amount,
+        after.target_reserve.borrowed_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+    require_eq!(
+        before.target_reserve.total_available_liquidity_amount - tokens_to_transfer_over,
+        after.target_reserve.total_available_liquidity_amount,
+        LendingError::ReserveAccountingMismatch
+    );
+   
+    require_eq!(
+        before.target_reserve.vault_balance - tokens_to_transfer_over,
+        after.target_reserve.vault_balance,
+        LendingError::ReserveVaultBalanceMismatch,
+    );
+
+   
+    require_eq!(
+        before.obligation.source_reserve_borrowed_amount - repaid_amount,
+        after.obligation.source_reserve_borrowed_amount,
+        LendingError::ObligationAccountingMismatch,
+    );
+    require_eq!(
+        before.obligation.target_reserve_borrowed_amount + borrowed_amount,
+        after.obligation.target_reserve_borrowed_amount,
+        LendingError::ObligationAccountingMismatch,
+    );
+    Ok(())
+}
+
 pub fn post_liquidate_repay_amount_check(max_repay: u64, actual_repay: u64) -> Result<()> {
     require_gte!(
         max_repay,
         actual_repay,
         LendingError::InsufficientRepayAmount
     );
+    Ok(())
+}
+
+pub fn execute_obligation_order_slippage_check(
+    execution_result: &ExecuteObligationOrderResult,
+    max_given_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
+) -> Result<()> {
+    let given_liquidity_amount = execution_result.executor_given_liquidity();
+    let received_liquidity_amount = execution_result.executor_received_liquidity();
+
+    if given_liquidity_amount > max_given_liquidity_amount {
+        xmsg!(
+            "Order executor's maximum given liquidity {} exceeded: {}",
+            max_given_liquidity_amount,
+            given_liquidity_amount,
+        );
+        return err!(LendingError::OrderExecutionSlippageExceeded);
+    }
+
+    if received_liquidity_amount < min_received_liquidity_amount {
+        xmsg!(
+            "Order executor's minimum received liquidity {} not met: {}",
+            min_received_liquidity_amount,
+            received_liquidity_amount,
+        );
+        return err!(LendingError::OrderExecutionSlippageExceeded);
+    }
+
     Ok(())
 }
 
@@ -621,5 +953,68 @@ pub fn validate_referrer_token_state(
         return err!(LendingError::ReferrerAccountReferrerMissmatch);
     }
 
+    Ok(())
+}
+
+pub fn is_only_with_compute_budget_ixs_check(
+    instruction_sysvar_account: &AccountInfo,
+) -> Result<()> {
+    let instruction_loader = ix_utils::BpfInstructionLoader {
+        instruction_sysvar_account_info: instruction_sysvar_account,
+    };
+
+    let current_index =
+        ix_utils::InstructionLoader::load_current_index(&instruction_loader)? as usize;
+    for (ix_index, ix_result) in ix_utils::IxIterator::new_at(0, &instruction_loader).enumerate() {
+        let ix = ix_result?;
+        if ix_index != current_index && ix.program_id != COMPUTE_BUDGET_PROGRAM_ID {
+            xmsg!(
+                "Transaction contains non-ComputeBudget instruction at index {}, only ComputeBudget instructions may accompany this ix",
+                ix_index
+            );
+            return err!(LendingError::OnlyComputeBudgetCompanionIxsAllowed);
+        }
+    }
+
+    Ok(())
+}
+
+pub fn ownership_transfer_cpi_check(instruction_sysvar_account: &AccountInfo) -> Result<()> {
+    crate::utils::check_cpi_call(instruction_sysvar_account)
+}
+
+pub fn obligation_ownership_transfer_execution_context_checks(
+    instruction_sysvar_account: &AccountInfo,
+) -> Result<()> {
+    is_only_with_compute_budget_ixs_check(instruction_sysvar_account)?;
+    ownership_transfer_cpi_check(instruction_sysvar_account)?;
+    Ok(())
+}
+
+pub fn obligation_ownership_transfer_precondition_checks(
+    instruction_sysvar_account: &AccountInfo,
+    obligation: &Obligation,
+) -> Result<()> {
+    obligation_ownership_transfer_execution_context_checks(instruction_sysvar_account)?;
+    obligation_has_no_active_orders_check(obligation)?;
+
+    Ok(())
+}
+
+
+
+
+
+
+
+pub fn obligation_has_no_active_orders_check(obligation: &Obligation) -> Result<()> {
+    require!(
+        obligation.active_borrow_orders().next().is_none(),
+        LendingError::ObligationHasActiveBorrowOrders,
+    );
+    require!(
+        obligation.active_obligation_orders().next().is_none(),
+        LendingError::ObligationHasActiveObligationOrders,
+    );
     Ok(())
 }

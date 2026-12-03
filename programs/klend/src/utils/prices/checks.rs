@@ -3,7 +3,9 @@ use anchor_lang::{prelude::*, solana_program::clock};
 use crate::{
     utils::{
         prices::{
-            types::TimestampedPriceWithTwap, utils::price_to_fraction, GetPriceResult, Price,
+            types::TimestampedPriceWithTwap,
+            utils::{price_to_fraction, MAX_TEN_POW_EXPONENT},
+            GetPriceResult, Price,
         },
         Fraction, FULL_BPS,
     },
@@ -25,20 +27,21 @@ pub(super) fn get_validated_price(
     let mut price_status = PriceStatusFlags::empty();
     let price_label = token_info.symbol();
 
-    let price_dec = match (price.price_load)() {
+    let price_timestamp = price.timestamp;
+    let price_dec = match price.load_non_zero() {
         Ok(price_dec) => {
             price_status.set(PriceStatusFlags::PRICE_LOADED, true);
             price_dec
         }
         Err(e) => {
-            msg!("Price is not available token=[{price_label}], {e:?}",);
+            xmsg!("Price is not available token=[{price_label}], {e:?}",);
             return None;
         }
     };
 
    
     match check_price_age(
-        price.timestamp,
+        price_timestamp,
         token_info.max_age_price_seconds,
         unix_timestamp,
     ) {
@@ -59,23 +62,24 @@ pub(super) fn get_validated_price(
             ) {
                 Ok(()) => price_status.set(PriceStatusFlags::TWAP_AGE_CHECKED, true),
                 Err(e) => {
-                    msg!("Price twap is too old token=[{price_label}], {e:?}",);
+                    xmsg!("Price twap is too old token=[{price_label}], {e:?}",);
                 }
             }
 
            
-            match (twap.price_load)()
+            match twap
+                .load_non_zero()
                 .and_then(|twap_dec| check_twap_in_tolerance(price_dec, twap_dec, token_info))
             {
                 Ok(()) => {
                     price_status.set(PriceStatusFlags::TWAP_CHECKED, true);
                 }
                 Err(e) => {
-                    msg!("Price twap check failed token=[{price_label}]: {e:?}",);
+                    xmsg!("Price twap check failed token=[{price_label}]: {e:?}",);
                 }
             }
         } else {
-            msg!("Price twap is not available but required, token=[{price_label}]",);
+            xmsg!("Price twap is not available but required, token=[{price_label}]",);
            
         }
     } else {
@@ -87,7 +91,7 @@ pub(super) fn get_validated_price(
    
     match check_price_heuristics(price_dec, &token_info.heuristic) {
         Ok(()) => price_status.set(PriceStatusFlags::HEURISTIC_CHECKED, true),
-        Err(e) => msg!("Price heuristic check failed token=[{price_label}]: {e:?}",),
+        Err(e) => xmsg!("Price heuristic check failed token=[{price_label}]: {e:?}",),
     }
 
     if token_info.block_price_usage == 0 {
@@ -96,7 +100,7 @@ pub(super) fn get_validated_price(
 
     Some(GetPriceResult {
         price: price_dec,
-        timestamp: price.timestamp,
+        timestamp: price_timestamp,
         status: price_status,
     })
 }
@@ -132,7 +136,7 @@ fn check_twap_in_tolerance(price: Fraction, twap: Fraction, token_info: &TokenIn
 
     if !is_within_tolerance(price, twap, acceptable_twap_tolerance_bps) {
         let token_span = token_info.symbol();
-        msg!(
+        xmsg!(
             "Price is too far from TWAP \
               token={token_span} \
               price={price} \
@@ -145,10 +149,26 @@ fn check_twap_in_tolerance(price: Fraction, twap: Fraction, token_info: &TokenIn
 }
 
 fn check_price_heuristics(token_price: Fraction, heuristic: &PriceHeuristic) -> Result<()> {
+    if heuristic.lower == 0 && heuristic.upper == 0 {
+        return Ok(());
+    }
+
+    let Some(exp) = u32::try_from(heuristic.exp)
+        .ok()
+        .filter(|exp| *exp <= MAX_TEN_POW_EXPONENT)
+    else {
+        xmsg!(
+            "Heuristic exponent {} is greater than the supported maximum of {}",
+            heuristic.exp,
+            MAX_TEN_POW_EXPONENT
+        );
+        return err!(LendingError::InvalidOracleConfig);
+    };
+
     if heuristic.lower > 0 {
         let lower_heuristic = Price {
             value: heuristic.lower,
-            exp: heuristic.exp.try_into().unwrap(),
+            exp,
         };
 
         let lower_heuristic = price_to_fraction(lower_heuristic);
@@ -161,7 +181,7 @@ fn check_price_heuristics(token_price: Fraction, heuristic: &PriceHeuristic) -> 
     if heuristic.upper > 0 {
         let upper_heuristic = Price {
             value: heuristic.upper,
-            exp: heuristic.exp.try_into().unwrap(),
+            exp,
         };
 
         let upper_heuristic = price_to_fraction(upper_heuristic);
@@ -173,5 +193,9 @@ fn check_price_heuristics(token_price: Fraction, heuristic: &PriceHeuristic) -> 
 
     Ok(())
 }
+
+
+
+
 
 

@@ -6,7 +6,7 @@ use crate::{
     lending_market::{flash_ixs, lending_checks, lending_operations},
     state::{LendingMarket, Reserve},
     utils::{seeds, token_transfer},
-    LendingAction, ReferrerTokenState,
+    xmsg, LendingAction, ReferrerTokenState,
 };
 
 pub fn process(
@@ -45,7 +45,7 @@ pub fn process(
                 Some(referrer_token_state_loader)
             }
             None => {
-                msg!("No referrer account provided");
+                xmsg!("No referrer account provided");
                 None
             }
         }
@@ -73,7 +73,7 @@ pub fn process(
     )?;
 
     if reserve_origination_fee > 0 {
-        token_transfer::pay_borrowing_fees_transfer(
+        token_transfer::reserve_fee_transfer(
             ctx.accounts.token_program.to_account_info(),
             ctx.accounts.reserve_liquidity_mint.to_account_info(),
             ctx.accounts.user_source_liquidity.to_account_info(),

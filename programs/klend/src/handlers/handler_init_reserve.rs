@@ -1,13 +1,17 @@
 use std::ops::Deref;
 
-use anchor_lang::{prelude::*, Accounts};
+use anchor_lang::{
+    prelude::*,
+    solana_program::sysvar::{instructions::Instructions as SysInstructions, SysvarId},
+    Accounts,
+};
 use anchor_spl::{
     token::Token,
     token_interface::{Mint, TokenAccount, TokenInterface},
 };
 
 use crate::{
-    gen_reserve_token_account_signer_seeds,
+    check_advance_nonce_ix_if_needed, gen_reserve_token_account_signer_seeds,
     lending_market::lending_operations,
     state::{
         reserve::{
@@ -16,12 +20,14 @@ use crate::{
         },
         LendingMarket, Reserve, ReserveConfig,
     },
-    utils::{account_ops, constraints, seeds, spltoken, token_transfer},
-    LendingError, ReserveStatus,
+    utils::{account_ops, constraints, seeds, spltoken, token_transfer, COLLATERAL_MINT_DECIMALS},
+    InterestRateBasis, LendingError, ReserveStatus,
 };
 
 pub fn process<'info>(ctx: Context<'_, '_, '_, 'info, InitReserve<'info>>) -> Result<()> {
-    let clock = &Clock::get()?;
+    check_advance_nonce_ix_if_needed!(ctx.accounts);
+
+    let clock = Clock::get()?;
     let reserve = &mut ctx.accounts.reserve.load_init()?;
     let market = &ctx.accounts.lending_market.load()?;
     let reserve_key = ctx.accounts.reserve.key();
@@ -76,7 +82,7 @@ pub fn process<'info>(ctx: Context<'_, '_, '_, 'info, InitReserve<'info>>) -> Re
     };
 
     reserve.init(InitReserveParams {
-        current_slot: clock.slot,
+        clock,
         lending_market: ctx.accounts.lending_market.key(),
         liquidity: Box::new(ReserveLiquidity::new(NewReserveLiquidityParams {
             mint_pubkey: ctx.accounts.reserve_liquidity_mint.key(),
@@ -94,6 +100,7 @@ pub fn process<'info>(ctx: Context<'_, '_, '_, 'info, InitReserve<'info>>) -> Re
         })),
         config: Box::new(ReserveConfig {
             status: ReserveStatus::Hidden.into(),
+            interest_rate_basis: InterestRateBasis::TrueApr.into(),
             ..Default::default()
         }),
     });
@@ -154,7 +161,7 @@ pub struct InitReserve<'info> {
         seeds = [seeds::RESERVE_COLL_MINT, reserve.key().as_ref()],
         bump,
         payer = signer,
-        mint::decimals = 6,
+        mint::decimals = COLLATERAL_MINT_DECIMALS,
         mint::authority = lending_market_authority,
         mint::token_program = collateral_token_program,
     )]
@@ -181,4 +188,8 @@ pub struct InitReserve<'info> {
     pub liquidity_token_program: Interface<'info, TokenInterface>,
     pub collateral_token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+
+    /// CHECK: Sysvar Instruction allowing introspection, fixed address
+    #[account(address = SysInstructions::id())]
+    pub instruction_sysvar_account: AccountInfo<'info>,
 }

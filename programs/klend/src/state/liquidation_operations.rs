@@ -5,50 +5,45 @@
 
 
 
-use std::{
-    cmp::{max, min, Ordering},
-    ops::RangeInclusive,
-};
+use std::cmp::{max, min, Ordering};
 
-use anchor_lang::{err, prelude::msg, Result};
+use anchor_lang::{err, Result};
 
 use crate::{
     fraction::FractionExtra,
-    obligation_order_operations::{
-        find_applicable_obligation_order, ConditionHit, OpportunityType,
-    },
     utils::{fraction::fraction, secs, Fraction, DUST_LAMPORT_THRESHOLD, ELEVATION_GROUP_NONE},
     xmsg, CalculateLiquidationResult, LendingError, LendingMarket, LiquidationCheckInputs,
     LiquidationParams, LiquidationReason, Obligation, ObligationCollateral, ObligationLiquidity,
-    ObligationOrder, Reserve, ReserveConfig,
+    Reserve, ReserveConfig,
 };
 
 
 
 pub fn max_liquidatable_borrowed_amount(
+    market: &LendingMarket,
     obligation: &Obligation,
-    liquidation_max_debt_close_factor_pct: u8,
-    market_max_liquidatable_debt_value_at_once: u64,
     liquidity: &ObligationLiquidity,
-    user_ltv: Fraction,
-    insolvency_risk_ltv_pct: u8,
     liquidation_reason: LiquidationReason,
 ) -> Fraction {
     match liquidation_reason {
        
-        LiquidationReason::ObligationOrder(obligation_order_index) => {
-            let obligation_order = &obligation.obligation_orders[obligation_order_index];
-            let order_size_amount = match obligation_order.opportunity_type() {
-                OpportunityType::DeleverageSingleDebtAmount => {
-                    obligation_order.opportunity_parameter()
-                }
-                OpportunityType::DeleverageAllDebt => Fraction::MAX,
-            };
-            order_size_amount.min(liquidity.borrowed_amount())
-        }
+        LiquidationReason::ReserveDebtMaturityReached => liquidity.borrowed_amount(),
        
-        LiquidationReason::ReserveDebtMaturityReached
-        | LiquidationReason::ObligationBorrowDebtTermReached => liquidity.borrowed_amount(),
+        LiquidationReason::ObligationBorrowDebtTermReached(secs_since_debt_term_end) => {
+            let throttle_protected_amount = market
+                .get_term_based_full_liquidation_duration_secs()
+                .map(|full_liquidation_duration_secs| {
+                    let secs_until_full_liq =
+                        full_liquidation_duration_secs.saturating_sub(secs_since_debt_term_end);
+                    liquidity
+                        .borrowed_amount_at_expiration()
+                        .full_mul_int_ratio(secs_until_full_liq, full_liquidation_duration_secs)
+                })
+                .unwrap_or_default();
+            liquidity
+                .borrowed_amount()
+                .saturating_sub(throttle_protected_amount)
+        }
        
         LiquidationReason::LtvExceeded
         | LiquidationReason::IndividualDeleveraging
@@ -60,21 +55,18 @@ pub fn max_liquidatable_borrowed_amount(
             let total_obligation_debt_mv = obligation.get_borrowed_assets_market_value();
 
             let liquidation_max_debt_close_factor_rate =
-                if user_ltv > Fraction::from_percent(insolvency_risk_ltv_pct) {
+                if obligation.loan_to_value() > market.get_insolvency_risk_unhealthy_ltv() {
                     Fraction::ONE
                 } else {
-                    Fraction::from_percent(liquidation_max_debt_close_factor_pct)
+                    market.get_liquidation_max_debt_close_factor()
                 };
-
-            let market_max_liquidatable_debt_value_at_once =
-                Fraction::from_num(market_max_liquidatable_debt_value_at_once);
 
             let calculated_liquidatable_mv =
                 total_obligation_debt_mv * liquidation_max_debt_close_factor_rate;
 
             let max_liquidatable_mv = calculated_liquidatable_mv
                 .min(obligation_debt_for_liquidity_mv)
-                .min(market_max_liquidatable_debt_value_at_once);
+                .min(market.get_max_liquidatable_debt_market_value_at_once());
 
            
             let max_liquidation_ratio = max_liquidatable_mv / obligation_debt_for_liquidity_mv;
@@ -99,14 +91,7 @@ pub fn calculate_liquidation(
     is_collateral_reserve_lowest_liquidation_ltv: bool,
     max_allowed_ltv_override_pct_opt: Option<u64>,
 ) -> Result<CalculateLiquidationResult> {
-    if obligation.deposited_value_sf == 0 {
-       
-        msg!("Deposited value backing a loan cannot be 0");
-        return err!(LendingError::InvalidObligationCollateral);
-    }
-
     let LiquidationParams {
-        user_ltv,
         liquidation_bonus_rate,
         liquidation_reason,
     } = get_liquidation_params(
@@ -130,8 +115,8 @@ pub fn calculate_liquidation(
     let debt_amount_to_liquidate =
         Fraction::from_num(debt_amount_to_liquidate).min(borrowed_amount);
 
-    let is_below_min_full_liquidation_value_threshold = !matches!(liquidation_reason, LiquidationReason::ObligationOrder(_))
-        && borrowed_value < lending_market.min_full_liquidation_value_threshold;
+    let is_below_min_full_liquidation_value_threshold =
+        borrowed_value < lending_market.min_full_liquidation_value_threshold;
 
    
     let debt_liquidation_amount_f = if is_below_min_full_liquidation_value_threshold {
@@ -139,7 +124,7 @@ pub fn calculate_liquidation(
        
        
         if debt_amount_to_liquidate < borrowed_amount {
-            msg!(
+            xmsg!(
                 "Liquidator-provided debt repay amount {} is too small to satisfy the required full liquidation {}",
                 debt_amount_to_liquidate.to_display(),
                 borrowed_amount.to_display()
@@ -148,16 +133,8 @@ pub fn calculate_liquidation(
         }
         borrowed_amount
     } else {
-        max_liquidatable_borrowed_amount(
-            obligation,
-            lending_market.liquidation_max_debt_close_factor_pct,
-            lending_market.max_liquidatable_debt_market_value_at_once,
-            liquidity,
-            user_ltv,
-            lending_market.insolvency_risk_unhealthy_ltv_pct,
-            liquidation_reason,
-        )
-        .min(debt_amount_to_liquidate)
+        max_liquidatable_borrowed_amount(lending_market, obligation, liquidity, liquidation_reason)
+            .min(debt_amount_to_liquidate)
     };
 
     let liquidation_ratio = debt_liquidation_amount_f / borrowed_amount;
@@ -216,7 +193,6 @@ pub fn get_liquidation_params(
         .or_else(|| check_market_wide_autodeleverage_obligation(&inputs))
         .or_else(|| check_reserve_debt_maturity_reached(&inputs))
         .or_else(|| check_borrow_reserve_debt_term_reached(&inputs))
-        .or_else(|| check_obligation_order_execution(&inputs))
         .ok_or_else(|| {
             xmsg!(
                 "Obligation is healthy and cannot be liquidated, LTV: {}",
@@ -235,9 +211,8 @@ pub fn get_liquidation_params(
     if matches!(
         params.liquidation_reason,
         LiquidationReason::LtvExceeded
-            | LiquidationReason::ObligationOrder(..)
             | LiquidationReason::ReserveDebtMaturityReached
-            | LiquidationReason::ObligationBorrowDebtTermReached
+            | LiquidationReason::ObligationBorrowDebtTermReached(..)
     ) && !is_collateral_reserve_lowest_liquidation_ltv
     {
         xmsg!("Collateral reserve must be the lowest liquidation LTV reserve");
@@ -296,7 +271,6 @@ pub fn check_liquidate_obligation(
     );
 
     Some(LiquidationParams {
-        user_ltv,
         liquidation_bonus_rate: calculate_liquidation_bonus(
             &collateral_reserve.config,
             &debt_reserve.config,
@@ -508,7 +482,6 @@ fn check_individual_autodeleverage_obligation(
     );
     xmsg!("Auto-deleveraging individual target LTV: {user_ltv}/{autodeleverage_target_ltv}, secs: {secs_since_deleveraging_started} ({days_since_deleveraging_started} days), liquidation bonus: {liquidation_bonus_rate}", );
     Some(LiquidationParams {
-        user_ltv,
         liquidation_bonus_rate,
         liquidation_reason: LiquidationReason::IndividualDeleveraging,
     })
@@ -604,7 +577,6 @@ fn check_reserve_debt_maturity_reached(
 
     xmsg!("Debt reserve's maturity timestamp has been reached, seconds: {secs_since_debt_maturity} ({days_since_debt_maturity} days), liquidation bonus: {liquidation_bonus_rate}", );
     Some(LiquidationParams {
-        user_ltv: obligation.loan_to_value(),
         liquidation_bonus_rate,
         liquidation_reason: LiquidationReason::ReserveDebtMaturityReached,
     })
@@ -642,55 +614,12 @@ fn check_borrow_reserve_debt_term_reached(
         obligation,
         days_since_debt_term_end,
     );
-    xmsg!("Obligation borrow's debt term has been reached, seconds: {secs_since_debt_term_end} ({days_since_debt_term_end} days), liquidation bonus: {liquidation_bonus_rate}", );
+    xmsg!("Obligation borrow's debt term has been reached {days_since_debt_term_end} days ago, liquidation bonus: {liquidation_bonus_rate}", );
     Some(LiquidationParams {
-        user_ltv: obligation.loan_to_value(),
         liquidation_bonus_rate,
-        liquidation_reason: LiquidationReason::ObligationBorrowDebtTermReached,
-    })
-}
-
-
-fn check_obligation_order_execution(
-    &LiquidationCheckInputs {
-        lending_market,
-        collateral_reserve,
-        debt_reserve,
-        obligation,
-        ..
-    }: &LiquidationCheckInputs,
-) -> Option<LiquidationParams> {
-    let (order_index, condition_hit) = find_applicable_obligation_order(
-        collateral_reserve,
-        debt_reserve,
-        obligation,
-        lending_market.is_price_triggered_liquidation_disabled(),
-    )?;
-    let order = &obligation.obligation_orders[order_index];
-    if !lending_market.is_obligation_order_execution_enabled() {
-        xmsg!(
-            "Obligation's order {}. condition {} is hit with {}, but the feature is disabled",
-            order_index,
-            order.condition_to_display(),
-            condition_hit
-        );
-        return None;
-    }
-    xmsg!(
-        "Obligation's order {}. condition {} is hit with {}, enabling the liquidator to {}",
-        order_index,
-        order.condition_to_display(),
-        condition_hit,
-        order.opportunity_to_display()
-    );
-    Some(LiquidationParams {
-        user_ltv: obligation.loan_to_value(),
-        liquidation_bonus_rate: calculate_order_execution_bonus_rate(
-            order,
-            &condition_hit,
-            obligation.no_bf_loan_to_value(),
+        liquidation_reason: LiquidationReason::ObligationBorrowDebtTermReached(
+            secs_since_debt_term_end,
         ),
-        liquidation_reason: LiquidationReason::ObligationOrder(order_index),
     })
 }
 
@@ -754,7 +683,6 @@ fn get_autodeleverage_liquidation_params(
        
         xmsg!("Auto-deleveraging LTV threshold crossed: {user_ltv}/{autodeleverage_ltv_threshold}, seconds: {secs_since_deleveraging_started} ({days_since_deleveraging_started} days), liquidation bonus: {liquidation_bonus_rate}", );
         Some(LiquidationParams {
-            user_ltv,
             liquidation_bonus_rate,
             liquidation_reason: LiquidationReason::MarketWideDeleveraging,
         })
@@ -890,59 +818,6 @@ pub(crate) fn calculate_autodeleverage_bonus_rate(
 
 
 
-
-
-
-
-
-
-
-pub(crate) fn calculate_order_execution_bonus_rate(
-    order: &ObligationOrder,
-    condition_hit: &ConditionHit,
-    user_no_bf_ltv: Fraction,
-) -> Fraction {
-    let theoretic_bonus_rate = match condition_hit.normalized_distance_from_threshold {
-        Some(normalized_distance_from_threshold) => interpolate_bonus_rate(
-            normalized_distance_from_threshold,
-            order.execution_bonus_rate_range(),
-        ),
-        None => get_constant_bonus_rate(order),
-    };
-   
-   
-    let diff_to_bad_debt = Fraction::ONE.saturating_sub(user_no_bf_ltv);
-    if theoretic_bonus_rate > diff_to_bad_debt {
-        xmsg!("At user_no_bf_ltv = {user_no_bf_ltv}, the calculated order execution bonus {theoretic_bonus_rate} is capped at {diff_to_bad_debt}", );
-        diff_to_bad_debt
-    } else {
-        theoretic_bonus_rate
-    }
-}
-
-fn interpolate_bonus_rate(
-    normalized_distance_from_threshold: Fraction,
-    bonus_rate_range: RangeInclusive<Fraction>,
-) -> Fraction {
-    bonus_rate_range.start()
-        + normalized_distance_from_threshold * (bonus_rate_range.end() - bonus_rate_range.start())
-}
-
-fn get_constant_bonus_rate(order: &ObligationOrder) -> Fraction {
-    let range = order.execution_bonus_rate_range();
-    if range.end() != range.start() {
-        panic!(
-            "The order validation should not have allowed non-constant bonus range when condition is {}; got: [{}; {}]",
-            order.condition_to_display(),
-            range.start(),
-            range.end()
-        );
-    }
-    *range.start()
-}
-
-
-
 pub fn calculate_protocol_liquidation_fee(
     amount_liquidated: u64,
     liquidation_bonus_rate: Fraction,
@@ -965,7 +840,6 @@ pub fn calculate_protocol_liquidation_fee(
     let bonus = amount_liquidated - (amount_liquidated / bonus_multiplier);
 
     let protocol_fee = bonus * protocol_fee_rate;
-    let protocol_fee: u64 = protocol_fee.to_ceil();
-
-    max(protocol_fee, 1)
+   
+    protocol_fee.to_ceil()
 }

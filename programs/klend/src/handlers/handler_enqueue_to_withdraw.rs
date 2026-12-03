@@ -14,7 +14,7 @@ use crate::{
         WITHDRAW_TICKET_SIZE,
     },
     withdraw_ticket::{ProgressCallbackType, WithdrawTicket},
-    LendingAction, LendingError, LendingMarket, Reserve,
+    xmsg, LendingAction, LendingError, LendingMarket, Reserve,
 };
 
 pub fn process(
@@ -36,7 +36,13 @@ pub fn process(
 
    
    
-    lending_operations::refresh_reserve(reserve, clock, None, lending_market.referral_fee_bps)?;
+    lending_operations::refresh_reserve(
+        reserve,
+        clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
 
     let initial_owner_queued_collateral_vault_balance =
         ctx.accounts.owner_queued_collateral_vault.amount;
@@ -44,6 +50,10 @@ pub fn process(
 
     let sequence_number =
         lending_operations::enqueue_to_withdraw(lending_market, reserve, collateral_amount)?;
+
+    xmsg!(
+        "enqueued withdraw ticket with sequence number {sequence_number} for {collateral_amount} ctokens",
+    );
 
     let progress_callback_custom_accounts =
         extract_progress_callback_custom_accounts(progress_callback_type, ctx.accounts)?;
@@ -122,13 +132,13 @@ fn extract_vault_address_from_kvault_signed_accounts(
 ) -> Result<Pubkey> {
    
     let Some(vault_account) = &accounts.progress_callback_custom_account_0 else {
-        msg!("The used progress callback requires the VaultState as a custom account");
+        xmsg!("The used progress callback requires the VaultState as a custom account");
         return err!(LendingError::InvalidWithdrawTicketProgressCallbackConfig);
     };
 
    
     if vault_account.owner != &CORRESPONDING_KAMINO_VAULT_PROGRAM_ID {
-        msg!(
+        xmsg!(
             "The VaultState account must belong to {}, but got {}",
             CORRESPONDING_KAMINO_VAULT_PROGRAM_ID,
             vault_account.owner
@@ -138,7 +148,7 @@ fn extract_vault_address_from_kvault_signed_accounts(
     let vault_data = vault_account.try_borrow_data()?;
     let vault_discriminator = &vault_data[..VAULT_STATE_DISCRIMINATOR.len().min(vault_data.len())];
     if vault_discriminator != VAULT_STATE_DISCRIMINATOR {
-        msg!(
+        xmsg!(
             "VaultState account should have discriminator {:?}, but got {:?}",
             VAULT_STATE_DISCRIMINATOR,
             vault_discriminator
@@ -149,7 +159,7 @@ fn extract_vault_address_from_kvault_signed_accounts(
    
     let expected_authority_address = pda::kvault::base_authority(vault_account.key());
     if accounts.owner.key != &expected_authority_address {
-        msg!(
+        xmsg!(
             "The signer must be a base authority of vault {}",
             vault_account.key()
         );

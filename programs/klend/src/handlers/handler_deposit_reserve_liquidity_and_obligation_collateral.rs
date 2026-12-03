@@ -14,8 +14,11 @@ use crate::{
     lending_market::{lending_checks, lending_operations},
     refresh_farms,
     state::{nested_accounts::*, obligation::Obligation, LendingMarket, Reserve},
-    utils::{seeds, token_transfer},
-    DepositLiquidityResult, LendingAction, MaxReservesAsCollateralCheck, ReserveFarmKind,
+    utils::{
+        permissioning::{check_permissions, PermissionedOp},
+        seeds, token_transfer,
+    },
+    xmsg, DepositLiquidityResult, LendingAction, MaxReservesAsCollateralCheck, ReserveFarmKind,
 };
 
 pub fn process_v1(
@@ -31,6 +34,7 @@ pub fn process_v1(
         ctx.accounts,
         liquidity_amount,
         MaxReservesAsCollateralCheck::Perform,
+        ctx.remaining_accounts.last(),
     )
 }
 
@@ -42,6 +46,7 @@ pub fn process_v2(
         &ctx.accounts.deposit_accounts,
         liquidity_amount,
         MaxReservesAsCollateralCheck::Perform,
+        ctx.remaining_accounts.last(),
     )?;
 
     refresh_farms!(
@@ -60,8 +65,9 @@ pub(super) fn process_impl(
     accounts: &DepositReserveLiquidityAndObligationCollateral,
     liquidity_amount: u64,
     max_reserves_as_collateral_check: MaxReservesAsCollateralCheck,
+    lending_market_permission_acct: Option<&AccountInfo>,
 ) -> Result<()> {
-    msg!(
+    xmsg!(
         "DepositReserveLiquidityAndObligationCollateral Reserve {} amount {}",
         accounts.reserve.key(),
         liquidity_amount
@@ -82,8 +88,24 @@ pub(super) fn process_impl(
     let lending_market_key = accounts.lending_market.key();
     let clock = Clock::get()?;
 
+    check_permissions(
+        lending_market,
+        &[&reserve],
+        PermissionedOp::DEPOSIT,
+        lending_market_permission_acct,
+    )?;
+
     let authority_signer_seeds =
         gen_signer_seeds!(lending_market_key, lending_market.bump_seed as u8);
+
+   
+    lending_operations::refresh_reserve(
+        reserve,
+        &clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
 
     let initial_reserve_token_balance =
         token_interface::accessor::amount(&accounts.reserve_liquidity_supply.to_account_info())?;
@@ -93,7 +115,14 @@ pub(super) fn process_impl(
         collateral_amount,
     } = lending_operations::deposit_reserve_liquidity(reserve, &clock, liquidity_amount)?;
 
-    lending_operations::refresh_reserve(reserve, &clock, None, lending_market.referral_fee_bps)?;
+   
+    lending_operations::refresh_reserve(
+        reserve,
+        &clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
 
     lending_operations::deposit_obligation_collateral(
         lending_market,
@@ -105,7 +134,7 @@ pub(super) fn process_impl(
         max_reserves_as_collateral_check,
     )?;
 
-    msg!(
+    xmsg!(
         "pnl: Deposit reserve liquidity {} and obligation collateral {}",
         liquidity_amount,
         collateral_amount

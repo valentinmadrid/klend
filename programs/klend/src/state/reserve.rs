@@ -5,8 +5,7 @@ use std::{
 
 use anchor_lang::{
     account, err,
-    prelude::{msg, Pubkey, *},
-    solana_program::clock::Slot,
+    prelude::{Pubkey, *},
     Result,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -17,15 +16,21 @@ use serde;
 
 #[cfg(feature = "serde")]
 use super::serde_bool_u8;
+#[cfg(feature = "serde")]
+use super::serde_reserve_status;
+#[cfg(feature = "serde")]
+use crate::utils::permissioning::bitflags_str;
 use crate::{
     fraction::FractionExtra,
+    lending_market::withdrawal_cap_operations::utils::remaining_withdrawal_caps_amount,
     state::{DepositLiquidityResult, LastUpdate, TokenInfo},
     utils::{
-        accounts::default_array, borrow_rate_curve::BorrowRateCurve, ten_pow, BigFraction,
-        Fraction, INITIAL_COLLATERAL_RATE, PROGRAM_VERSION, RESERVE_CONFIG_SIZE, RESERVE_SIZE,
-        SLOTS_PER_YEAR, U256,
+        accounts::default_array, borrow_rate_curve::BorrowRateCurve, permissioning::PermissionedOp,
+        secs::checked_secs_to_slots, ten_pow, BigFraction, Fraction, FRACTION_ONE_SCALED, FULL_BPS,
+        INITIAL_COLLATERAL_RATE, PROGRAM_VERSION, RESERVE_CONFIG_SIZE, RESERVE_SIZE,
+        SECONDS_PER_YEAR, SLOTS_PER_YEAR, U256,
     },
-    BorrowSize, CalculateBorrowResult, CalculateRepayResult, LendingError, LendingResult,
+    xmsg, BorrowSize, CalculateBorrowResult, CalculateRepayResult, LendingError, LendingResult,
     ReferrerTokenState,
 };
 
@@ -87,7 +92,7 @@ pub struct Reserve {
     pub config: ReserveConfig,
 
     #[derivative(Debug = "ignore")]
-    pub config_padding: [u64; 114],
+    pub config_padding: [u64; 112],
 
     pub borrowed_amount_outside_elevation_group: u64,
 
@@ -142,12 +147,105 @@ pub enum ReserveFarmKind {
     Debt = 1,
 }
 
+
+
+
+#[derive(
+    AnchorSerialize,
+    AnchorDeserialize,
+    TryFromPrimitive,
+    IntoPrimitive,
+    PartialEq,
+    Eq,
+    Clone,
+    Copy,
+    Debug,
+    strum::Display,
+    strum::EnumIter,
+)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[repr(u8)]
+pub enum InterestRateBasis {
+
+
+    Legacy = 0,
+
+
+    TrueApr = 1,
+}
+
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccrualDuration {
+    pub elapsed_units: u64,
+    pub units_per_year: u64,
+}
+
+impl AccrualDuration {
+
+    pub fn slots(elapsed_slots: u64) -> Self {
+        Self {
+            elapsed_units: elapsed_slots,
+            units_per_year: SLOTS_PER_YEAR,
+        }
+    }
+
+
+
+    pub fn seconds(elapsed_seconds: u64) -> Self {
+        Self {
+            elapsed_units: elapsed_seconds,
+            units_per_year: SECONDS_PER_YEAR,
+        }
+    }
+
+
+    pub fn since(
+        basis: InterestRateBasis,
+        last_update: &LastUpdate,
+        clock: &Clock,
+    ) -> Result<Self> {
+        Ok(match basis {
+            InterestRateBasis::Legacy => Self::slots(last_update.slots_elapsed(clock.slot)?),
+            InterestRateBasis::TrueApr => {
+                let last_accrual_timestamp = last_update.get_timestamp();
+                let elapsed_seconds = if last_accrual_timestamp == 0 {
+                   
+                   
+                   
+                   
+
+                   
+                   
+                   
+
+                   
+                   
+                   
+                   
+                    0
+                } else {
+                    u64::try_from(clock.unix_timestamp)
+                        .expect("negative timestamp")
+                        .saturating_sub(last_accrual_timestamp)
+                };
+                Self::seconds(elapsed_seconds)
+            }
+        })
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.elapsed_units == 0
+    }
+}
+
 impl Reserve {
 
     pub fn init(&mut self, params: InitReserveParams) {
         *self = Self::default();
         self.version = PROGRAM_VERSION as u64;
-        self.last_update = LastUpdate::new(params.current_slot);
+        self.last_update = LastUpdate::new(&params.clock);
         self.lending_market = params.lending_market;
         self.liquidity = *params.liquidity;
         self.collateral = *params.collateral;
@@ -183,6 +281,14 @@ impl Reserve {
         }
     }
 
+    pub fn get_permissioned_ops(&self) -> PermissionedOp {
+        PermissionedOp::from_bits_truncate(self.config.permissioned_ops)
+    }
+
+    pub fn requires_permission(&self, op: PermissionedOp) -> bool {
+        op.intersects(self.get_permissioned_ops())
+    }
+
     pub fn token_symbol(&self) -> &str {
         self.config.token_info.symbol()
     }
@@ -205,12 +311,22 @@ impl Reserve {
 
     pub fn freely_available_liquidity_amount(&self) -> u64 {
        
-        let liquidity_for_queued_collateral = self
-            .collateral_exchange_rate()
-            .collateral_to_liquidity(self.withdraw_queue.queued_collateral_amount);
         self.liquidity
             .total_available_amount
-            .saturating_sub(liquidity_for_queued_collateral)
+            .saturating_sub(self.queued_liquidity_amount())
+    }
+
+
+
+
+
+
+
+
+
+    pub fn queued_liquidity_amount(&self) -> u64 {
+        self.collateral_exchange_rate()
+            .collateral_to_liquidity(self.withdraw_queue.queued_collateral_amount)
     }
 
 
@@ -293,6 +409,111 @@ impl Reserve {
     pub fn freely_redeemable_collateral_amount(&self) -> u64 {
         self.total_redeemable_collateral_amount()
             .saturating_sub(self.withdraw_queue.queued_collateral_amount)
+    }
+
+
+
+
+
+
+    pub fn borrowable_liquidity_amount_outside_elevation_group(
+        &self,
+        timestamp: u64,
+    ) -> Result<u64> {
+       
+        let sufficient_liquidity_limit = self.freely_available_liquidity_amount();
+        if sufficient_liquidity_limit == 0 {
+            return err!(LendingError::InsufficientLiquidity);
+        }
+
+       
+        let borrow_capacity_limit = self.remaining_borrow_capacity().to_floor();
+        if borrow_capacity_limit == 0 {
+            return err!(LendingError::BorrowLimitExceeded);
+        }
+
+       
+        let remaining_borrow_limit_outside_elevation_group = self
+            .config
+            .borrow_limit_outside_elevation_group
+            .saturating_sub(self.borrowed_amount_outside_elevation_group);
+        if remaining_borrow_limit_outside_elevation_group == 0 {
+            return err!(LendingError::ElevationGroupBorrowLimitExceeded);
+        }
+
+       
+        let utilization_rate_limit = if let Some(max_borrowing_utilization_rate) =
+            self.config.max_borrowing_utilization_rate()
+        {
+            let utilization_limit_borrow_amount =
+                self.liquidity.total_supply() * max_borrowing_utilization_rate;
+           
+           
+           
+           
+            utilization_limit_borrow_amount
+                .saturating_sub(self.liquidity.total_borrow())
+                .saturating_sub(Fraction::DELTA)
+                .to_floor::<u64>()
+        } else {
+            self.liquidity.total_supply().to_floor()
+        };
+
+        if utilization_rate_limit == 0 {
+            return err!(LendingError::BorrowingAboveUtilizationRateDisabled);
+        }
+
+       
+        let withdrawal_caps_limit =
+            remaining_withdrawal_caps_amount(&self.config.debt_withdrawal_cap, timestamp);
+        if withdrawal_caps_limit == 0 {
+            return err!(LendingError::WithdrawalCapReached);
+        }
+
+       
+        Ok([
+            sufficient_liquidity_limit,
+            borrow_capacity_limit,
+            remaining_borrow_limit_outside_elevation_group,
+            utilization_rate_limit,
+            withdrawal_caps_limit,
+        ]
+        .into_iter()
+        .min()
+        .expect("statically non-empty array"))
+    }
+
+
+    pub fn remaining_borrow_capacity(&self) -> Fraction {
+        Fraction::from(self.config.borrow_limit).saturating_sub(self.liquidity.total_borrow())
+    }
+
+
+
+
+
+
+
+    pub fn add_debt_against_this_reserve_in_elevation_group(
+        &mut self,
+        elevation_group_index: usize,
+        amount: u64,
+    ) -> Result<u64> {
+        let debt_limit = self
+            .config
+            .borrow_limit_against_this_collateral_in_elevation_group[elevation_group_index];
+        let new_amount = self.borrowed_amounts_against_this_reserve_in_elevation_groups
+            [elevation_group_index]
+            .checked_add(amount)
+            .ok_or_else(|| error!(LendingError::ElevationGroupBorrowLimitExceeded))?;
+        require_gte!(
+            debt_limit,
+            new_amount,
+            LendingError::ElevationGroupBorrowLimitExceeded
+        );
+        self.borrowed_amounts_against_this_reserve_in_elevation_groups[elevation_group_index] =
+            new_amount;
+        Ok(new_amount)
     }
 
     pub fn add_farm(&mut self, farm_state: &Pubkey, mode: ReserveFarmKind) {
@@ -388,7 +609,7 @@ impl Reserve {
         self.liquidity.accumulated_protocol_fees_sf = accumulated_protocol_fees_f
             .checked_sub(withdraw_amount_f)
             .ok_or_else(|| {
-                msg!(
+                xmsg!(
                     "Accumulated protocol fees {} cannot be less than withdraw amount {}",
                     accumulated_protocol_fees_f.to_display(),
                     withdraw_amount_f.to_display()
@@ -416,7 +637,7 @@ impl Reserve {
         let new_accumulated_referrer_fees_f = accumulated_referrer_fees_f
             .checked_sub(withdraw_amount_f)
             .ok_or_else(|| {
-                msg!(
+                xmsg!(
                     "Accumulated referrer fees {} cannot be less than withdraw amount {}",
                     accumulated_referrer_fees_f.to_display(),
                     withdraw_amount_f.to_display()
@@ -432,7 +653,7 @@ impl Reserve {
         let new_referrer_amount_unclaimed_f = referrer_amount_unclaimed_f
             .checked_sub(withdraw_amount_f)
             .ok_or_else(|| {
-                msg!(
+                xmsg!(
                     "Unclaimed referrer fees {} cannot be less than withdraw amount {}",
                     referrer_amount_unclaimed_f.to_display(),
                     withdraw_amount_f.to_display()
@@ -452,25 +673,101 @@ impl Reserve {
     }
 
 
-    pub fn accrue_interest(&mut self, current_slot: Slot, referral_fee_bps: u16) -> Result<()> {
-        let slots_elapsed = self.last_update.slots_elapsed(current_slot)?;
-        if slots_elapsed > 0 {
-            let current_borrow_rate = self.current_borrow_rate()?;
-            let protocol_take_rate = Fraction::from_percent(self.config.protocol_take_rate_pct);
-            let referral_rate = Fraction::from_bps(referral_fee_bps);
-            let host_fixed_interest_rate =
-                Fraction::from_bps(self.config.host_fixed_interest_rate_bps);
-
-            self.liquidity.compound_interest(
-                current_borrow_rate,
-                host_fixed_interest_rate,
-                slots_elapsed,
-                protocol_take_rate,
-                referral_rate,
-            )?;
+    pub fn accrue_interest(
+        &mut self,
+        duration: AccrualDuration,
+        referral_fee_bps: u16,
+    ) -> Result<()> {
+        if duration.is_zero() {
+            return Ok(());
         }
 
+        self.liquidity.compound_interest(
+            self.current_borrow_rate()?,
+            self.config.host_fixed_interest_rate(),
+            duration,
+            self.config.protocol_take_rate(),
+            Fraction::from_bps(referral_fee_bps),
+        )?;
+
         Ok(())
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+    pub fn distribute_rewards(
+        &mut self,
+        duration: AccrualDuration,
+        max_apr_bps: u16,
+    ) -> Result<u64> {
+        let AccrualDuration {
+            elapsed_units,
+            units_per_year,
+        } = duration;
+        if elapsed_units == 0
+            || max_apr_bps == 0
+            || self.config.rewards_amount_per_accrual_unit == 0
+            || self.liquidity.rewards_amount_available == 0
+            || self.collateral.mint_total_supply == 0
+        {
+            return Ok(0);
+        }
+
+        let raw_distribution: u128 = (self.config.rewards_amount_per_accrual_unit as u128)
+            .saturating_mul(elapsed_units as u128);
+
+       
+       
+
+       
+       
+       
+       
+        let total_supply_u128: u128 = self.liquidity.total_supply().to_floor();
+        let apr_cap_numerator = total_supply_u128
+            .saturating_mul(u128::from(max_apr_bps))
+            .saturating_mul(u128::from(elapsed_units));
+        let apr_cap_denominator = u128::from(FULL_BPS) * u128::from(units_per_year);
+        let apr_cap_u128 = apr_cap_numerator / apr_cap_denominator;
+
+        let to_distribute_u128 = raw_distribution
+            .min(apr_cap_u128)
+            .min(u128::from(self.liquidity.rewards_amount_available));
+        let to_distribute =
+            u64::try_from(to_distribute_u128).map_err(|_| error!(LendingError::MathOverflow))?;
+
+        if to_distribute == 0 {
+            return Ok(0);
+        }
+
+        self.liquidity.rewards_amount_available = self
+            .liquidity
+            .rewards_amount_available
+            .checked_sub(to_distribute)
+            .ok_or_else(|| error!(LendingError::MathOverflow))?;
+        self.liquidity.total_available_amount = self
+            .liquidity
+            .total_available_amount
+            .checked_add(to_distribute)
+            .ok_or_else(|| error!(LendingError::MathOverflow))?;
+
+        xmsg!(
+            "Reserve rewards distributed: units={} amount={} remaining={}",
+            elapsed_units,
+            to_distribute,
+            self.liquidity.rewards_amount_available,
+        );
+
+        Ok(to_distribute)
     }
 
 
@@ -498,48 +795,72 @@ impl Reserve {
     }
 
 
+
+    pub fn projected_accrual_duration(&self, time_period: Fraction) -> Result<AccrualDuration> {
+        Ok(match self.config.get_interest_rate_basis() {
+            InterestRateBasis::Legacy => {
+                AccrualDuration::slots(checked_secs_to_slots(time_period)?)
+            }
+            InterestRateBasis::TrueApr => AccrualDuration::seconds(
+                time_period
+                    .try_to_ceil()
+                    .ok_or_else(|| error!(LendingError::MathOverflow))?,
+            ),
+        })
+    }
+
+
+
+
+
+
+
+    pub fn calculate_future_cumulative_borrow_rate(
+        &self,
+        duration: AccrualDuration,
+    ) -> Result<BigFraction> {
+        let previous_cumulative_borrow_rate =
+            BigFraction::from(self.liquidity.cumulative_borrow_rate_bsf);
+
+        let compounded_interest_rate = approximate_compounded_interest(
+            self.current_borrow_rate()? + self.config.host_fixed_interest_rate(),
+            duration,
+        );
+
+        Ok(previous_cumulative_borrow_rate * BigFraction::from(compounded_interest_rate))
+    }
+
+
     pub fn calculate_borrow(
         &self,
         borrow_size: BorrowSize,
         max_borrow_factor_adjusted_debt_value: Fraction,
-        remaining_reserve_borrow: Fraction,
         referral_fee_bps: u16,
         is_in_elevation_group: bool,
         has_referrer: bool,
     ) -> Result<CalculateBorrowResult> {
-        let decimals = self.liquidity.mint_factor();
-        let market_price_f = self.liquidity.get_market_price();
         let borrow_factor_f = self.borrow_factor_f(is_in_elevation_group);
 
         match borrow_size {
             BorrowSize::AllAvailable => self.calculate_borrow_all_available(
                 max_borrow_factor_adjusted_debt_value,
-                remaining_reserve_borrow,
                 referral_fee_bps,
                 has_referrer,
-                decimals,
-                market_price_f,
                 borrow_factor_f,
             ),
             BorrowSize::Exact(receive_amount) => self.calculate_borrow_exact(
                 receive_amount,
                 max_borrow_factor_adjusted_debt_value,
-                remaining_reserve_borrow,
                 referral_fee_bps,
                 has_referrer,
-                decimals,
-                market_price_f,
                 borrow_factor_f,
             ),
             BorrowSize::AtMost(requested_receive_amount) => {
                 let borrow_exact_result = self.calculate_borrow_exact(
                     requested_receive_amount,
                     max_borrow_factor_adjusted_debt_value,
-                    remaining_reserve_borrow,
                     referral_fee_bps,
                     has_referrer,
-                    decimals,
-                    market_price_f,
                     borrow_factor_f,
                 );
                
@@ -553,11 +874,8 @@ impl Reserve {
                 {
                     self.calculate_borrow_all_available(
                         max_borrow_factor_adjusted_debt_value,
-                        remaining_reserve_borrow,
                         referral_fee_bps,
                         has_referrer,
-                        decimals,
-                        market_price_f,
                         borrow_factor_f,
                     )
                 } else {
@@ -567,22 +885,22 @@ impl Reserve {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn calculate_borrow_all_available(
         &self,
         max_borrow_factor_adjusted_debt_value: Fraction,
-        remaining_reserve_borrow: Fraction,
         referral_fee_bps: u16,
         has_referrer: bool,
-        decimals: u64,
-        market_price_f: Fraction,
         borrow_factor_f: Fraction,
     ) -> Result<CalculateBorrowResult> {
-        let borrow_amount_f = (max_borrow_factor_adjusted_debt_value * u128::from(decimals)
-            / market_price_f
-            / borrow_factor_f)
-            .min(remaining_reserve_borrow)
-            .min(self.freely_available_liquidity_amount().into());
+        let max_obligation_borrow_amount = self
+            .liquidity
+            .market_value_to_liquidity_amount(max_borrow_factor_adjusted_debt_value)
+            / borrow_factor_f;
+        let max_reserve_borrow_amount = min(
+            self.remaining_borrow_capacity(),
+            self.freely_available_liquidity_amount().into(),
+        );
+        let borrow_amount_f = min(max_obligation_borrow_amount, max_reserve_borrow_amount);
         let (origination_fee, referrer_fee) = self.config.fees.calculate_borrow_fees(
             borrow_amount_f,
             FeeCalculation::Inclusive,
@@ -600,16 +918,12 @@ impl Reserve {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn calculate_borrow_exact(
         &self,
         receive_amount: u64,
         max_borrow_factor_adjusted_debt_value: Fraction,
-        remaining_reserve_borrow: Fraction,
         referral_fee_bps: u16,
         has_referrer: bool,
-        decimals: u64,
-        market_price_f: Fraction,
         borrow_factor_f: Fraction,
     ) -> Result<CalculateBorrowResult> {
         let receive_amount_f = Fraction::from(receive_amount);
@@ -620,32 +934,33 @@ impl Reserve {
             has_referrer,
         )?;
         let borrow_amount_f = receive_amount_f + Fraction::from_num(origination_fee + referrer_fee);
-        let borrow_factor_adjusted_debt_value = borrow_amount_f
-            .mul(market_price_f)
-            .div(u128::from(decimals))
-            .mul(borrow_factor_f);
+        let debt_value = self
+            .liquidity
+            .liquidity_amount_to_market_value(borrow_amount_f);
+        let borrow_factor_adjusted_debt_value = debt_value * borrow_factor_f;
 
         if borrow_factor_adjusted_debt_value > max_borrow_factor_adjusted_debt_value {
-            msg!(
+            xmsg!(
                 "Borrow value {} cannot exceed maximum borrow value {}",
                 borrow_factor_adjusted_debt_value.to_display(),
                 max_borrow_factor_adjusted_debt_value.to_display(),
             );
             return err!(LendingError::BorrowTooLarge);
         }
-        if borrow_amount_f > remaining_reserve_borrow {
-            msg!(
+        let remaining_borrow_capacity_f = self.remaining_borrow_capacity();
+        if borrow_amount_f > remaining_borrow_capacity_f {
+            xmsg!(
                 "Borrowing {} (including fees: {}) would exceed the reserve's remaining limit {}",
                 receive_amount,
                 borrow_amount_f.to_display(),
-                remaining_reserve_borrow.to_display(),
+                remaining_borrow_capacity_f.to_display(),
             );
             return err!(LendingError::BorrowLimitExceeded);
         }
         let reserve_available_liquidity_f =
             Fraction::from(self.freely_available_liquidity_amount());
         if borrow_amount_f > reserve_available_liquidity_f {
-            msg!(
+            xmsg!(
                 "Borrowing {} (including fees: {}) would exceed the reserve's remaining liquidity {}",
                 receive_amount,
                 borrow_amount_f.to_display(),
@@ -715,7 +1030,7 @@ impl Reserve {
 
     fn withdraw_including_queued(&mut self, liquidity_amount: u64) -> Result<()> {
         if liquidity_amount > self.liquidity.total_available_amount {
-            msg!(
+            xmsg!(
                 "Withdraw amount {} cannot exceed the total available amount {}",
                 liquidity_amount,
                 self.liquidity.total_available_amount
@@ -730,7 +1045,7 @@ impl Reserve {
     fn withdraw_freely_available(&mut self, liquidity_amount: u64) -> Result<()> {
         let freely_available_amount = self.freely_available_liquidity_amount();
         if liquidity_amount > freely_available_amount {
-            msg!(
+            xmsg!(
                 "Withdraw liquidity amount {} cannot exceed the freely available amount {}",
                 liquidity_amount,
                 freely_available_amount
@@ -756,6 +1071,14 @@ impl Reserve {
         self.config.deposit_limit == 0 && self.config.borrow_limit == 0
     }
 
+
+
+
+
+    pub fn is_predeposit(&self, min_initial_deposit_amount: u64) -> bool {
+        !self.is_used(min_initial_deposit_amount) && self.is_usage_blocked()
+    }
+
     pub fn has_initial_deposit(&self) -> bool {
         self.total_available_liquidity_amount() > 0 || self.collateral.mint_total_supply > 0
     }
@@ -764,7 +1087,7 @@ impl Reserve {
 
 pub struct InitReserveParams {
 
-    pub current_slot: Slot,
+    pub clock: Clock,
 
     pub lending_market: Pubkey,
 
@@ -823,7 +1146,17 @@ pub struct ReserveLiquidity {
 
     pub token_program: Pubkey,
 
-    pub padding2: [u64; 51],
+
+
+
+
+
+
+
+
+    pub rewards_amount_available: u64,
+
+    pub padding2: [u64; 50],
     pub padding3: [u128; 32],
 }
 
@@ -860,10 +1193,20 @@ impl WithdrawQueue {
 
 
 
-    pub fn dequeue(&mut self, collateral_amount: u64, ticket_emptied: bool) {
+
+    pub fn dequeue(&mut self, collateral_amount: u64, ticket_closed: bool) {
         self.queued_collateral_amount -= collateral_amount;
-        if ticket_emptied {
+        if ticket_closed {
             self.next_withdrawable_ticket_sequence_number += 1;
+        }
+    }
+
+
+    pub fn currently_withdrawable_ticket_sequence_number(&self) -> Option<u64> {
+        if self.next_withdrawable_ticket_sequence_number < self.next_issued_ticket_sequence_number {
+            Some(self.next_withdrawable_ticket_sequence_number)
+        } else {
+            None
         }
     }
 }
@@ -887,6 +1230,7 @@ impl Default for ReserveLiquidity {
             absolute_referral_rate_sf: 0,
             market_price_last_updated_ts: 0,
             token_program: Pubkey::default(),
+            rewards_amount_available: 0,
             padding2: default_array(),
             padding3: default_array(),
         }
@@ -923,6 +1267,7 @@ impl ReserveLiquidity {
             absolute_referral_rate_sf: 0,
             market_price_last_updated_ts: 0,
             token_program: mint_token_program,
+            rewards_amount_available: 0,
             padding2: default_array(),
             padding3: default_array(),
         }
@@ -961,7 +1306,7 @@ impl ReserveLiquidity {
         self.borrowed_amount_sf = borrowed_amount_f
             .checked_sub(safe_settle_amount)
             .ok_or_else(|| {
-                msg!(
+                xmsg!(
                     "Borrowed amount {} cannot be less than settle amount {}",
                     borrowed_amount_f.to_display(),
                     safe_settle_amount.to_display()
@@ -970,6 +1315,36 @@ impl ReserveLiquidity {
             })?
             .to_bits();
 
+        Ok(())
+    }
+
+
+
+
+    pub fn accumulate_early_repay_penalty(&mut self, penalty_lamports: u64) -> LendingResult<()> {
+        let penalty_f = Fraction::from_num(penalty_lamports);
+        let accumulated_protocol_fees_f = Fraction::from_bits(self.accumulated_protocol_fees_sf);
+        self.accumulated_protocol_fees_sf = (accumulated_protocol_fees_f + penalty_f).to_bits();
+        self.total_available_amount += penalty_lamports;
+        Ok(())
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    pub fn add_liquidation_protocol_fee(&mut self, fee_amount: Fraction) -> LendingResult<()> {
+        let accumulated_protocol_fees_f = Fraction::from_bits(self.accumulated_protocol_fees_sf);
+        self.accumulated_protocol_fees_sf = (accumulated_protocol_fees_f + fee_amount).to_bits();
         Ok(())
     }
 
@@ -991,6 +1366,23 @@ impl ReserveLiquidity {
 
 
 
+   
+    pub fn liquidity_amount_to_market_value(&self, liquidity_amount: Fraction) -> Fraction {
+        let mint_factor_sf = u128::from(self.mint_factor()) * FRACTION_ONE_SCALED;
+        liquidity_amount.full_mul_int_ratio(self.market_price_sf, mint_factor_sf)
+    }
+
+
+
+
+    pub fn market_value_to_liquidity_amount(&self, market_value: Fraction) -> Fraction {
+        let mint_factor_sf = u128::from(self.mint_factor()) * FRACTION_ONE_SCALED;
+        market_value.full_mul_int_ratio(mint_factor_sf, self.market_price_sf)
+    }
+
+
+
+
 
 
 
@@ -999,7 +1391,7 @@ impl ReserveLiquidity {
         &mut self,
         current_borrow_rate: Fraction,
         host_fixed_interest_rate: Fraction,
-        slots_elapsed: u64,
+        duration: AccrualDuration,
         protocol_take_rate: Fraction,
         referral_rate: Fraction,
     ) -> LendingResult<()> {
@@ -1011,11 +1403,11 @@ impl ReserveLiquidity {
        
         let compounded_interest_rate = approximate_compounded_interest(
             current_borrow_rate + host_fixed_interest_rate,
-            slots_elapsed,
+            duration,
         );
        
         let compounded_fixed_rate =
-            approximate_compounded_interest(host_fixed_interest_rate, slots_elapsed);
+            approximate_compounded_interest(host_fixed_interest_rate, duration);
 
         let new_cumulative_borrow_rate: BigFraction =
             previous_cumulative_borrow_rate * BigFraction::from(compounded_interest_rate);
@@ -1056,10 +1448,31 @@ impl ReserveLiquidity {
 
 
 
+
+
+
+
+
+
+
+
+
     pub fn forgive_debt(&mut self, liquidity_amount: Fraction) {
         let amt = Fraction::from_bits(self.borrowed_amount_sf);
-        let new_amt = amt - liquidity_amount;
+        let new_amt = amt.saturating_sub(liquidity_amount);
         self.borrowed_amount_sf = new_amt.to_bits();
+
+       
+        let mut remaining = Fraction::from(self.total_available_amount) + new_amt;
+        for fees_sf in [
+            &mut self.accumulated_referrer_fees_sf,
+            &mut self.pending_referrer_fees_sf,    
+            &mut self.accumulated_protocol_fees_sf,
+        ] {
+            let fees = min(Fraction::from_bits(*fees_sf), remaining);
+            remaining -= fees;
+            *fees_sf = fees.to_bits();
+        }
     }
 
     pub fn get_market_price(&self) -> Fraction {
@@ -1132,7 +1545,7 @@ impl ReserveCollateral {
             .mint_total_supply
             .checked_sub(collateral_amount)
             .ok_or_else(|| {
-                msg!(
+                xmsg!(
                     "Mint total supply {} cannot be less than collateral amount {}",
                     self.mint_total_supply,
                     collateral_amount
@@ -1212,12 +1625,34 @@ impl CollateralExchangeRate {
 
 
 
-    pub fn fraction_collateral_to_liquidity(&self, collateral_amount: Fraction) -> Fraction {
+
+    pub fn checked_fraction_collateral_to_liquidity(
+        &self,
+        collateral_amount: Fraction,
+    ) -> Option<Fraction> {
         (BigFraction::from(collateral_amount) * BigFraction::from(self.liquidity)
             / self.collateral_supply)
             .try_into()
-           
-           
+            .ok()
+    }
+
+
+
+
+
+    pub fn saturating_fraction_collateral_to_liquidity(
+        &self,
+        collateral_amount: Fraction,
+    ) -> Fraction {
+        self.checked_fraction_collateral_to_liquidity(collateral_amount)
+            .unwrap_or_else(|| Fraction::from(u64::MAX))
+    }
+
+
+
+
+    pub fn fraction_collateral_to_liquidity(&self, collateral_amount: Fraction) -> Fraction {
+        self.checked_fraction_collateral_to_liquidity(collateral_amount)
             .expect("fraction_collateral_to_liquidity: liquidity_amount overflow")
     }
 
@@ -1322,6 +1757,7 @@ static_assertions::const_assert_eq!(0, std::mem::size_of::<ReserveConfig>() % 8)
 #[repr(C)]
 pub struct ReserveConfig {
 
+    #[cfg_attr(feature = "serde", serde(with = "serde_reserve_status"))]
     pub status: u8,
 
     pub padding_deprecated_asset_tier: u8,
@@ -1336,9 +1772,28 @@ pub struct ReserveConfig {
     pub block_ctoken_usage: u8,
 
 
+
+    pub early_repay_remaining_interest_pct: u8,
+
+
+
+
+
+
+    #[cfg_attr(feature = "serde", serde(with = "serde_bool_u8"))]
+    pub emergency_mode: u8,
+
+
+
+
+
+
+    pub interest_rate_basis: u8,
+
+
     #[cfg_attr(feature = "serde", serde(skip_serializing, default))]
     #[derivative(Debug = "ignore")]
-    pub reserved_1: [u8; 6],
+    pub reserved_1: [u8; 3],
 
 
     pub protocol_order_execution_fee_pct: u8,
@@ -1433,9 +1888,33 @@ pub struct ReserveConfig {
 
 
     pub debt_term_seconds: u64,
+
+
+
+
+
+
+
+
+
+
+
+
+    pub rewards_amount_per_accrual_unit: u64,
+
+
+
+
+    #[cfg_attr(feature = "serde", serde(with = "bitflags_str", default))]
+    pub permissioned_ops: u64,
 }
 
 impl ReserveConfig {
+
+    pub fn get_interest_rate_basis(&self) -> InterestRateBasis {
+        InterestRateBasis::try_from(self.interest_rate_basis).expect("invalid interest rate basis")
+    }
+
 
     pub fn get_borrow_factor(&self) -> Fraction {
         max(
@@ -1457,6 +1936,10 @@ impl ReserveConfig {
         self.block_ctoken_usage != false as u8
     }
 
+    pub fn is_emergency_mode(&self) -> bool {
+        self.emergency_mode != false as u8
+    }
+
 
     pub fn get_debt_term_seconds(&self) -> Option<u64> {
         if self.debt_term_seconds == 0 {
@@ -1464,6 +1947,11 @@ impl ReserveConfig {
         } else {
             Some(self.debt_term_seconds)
         }
+    }
+
+
+    pub fn get_early_repay_penalty_remaining_interest_pct(&self) -> Fraction {
+        Fraction::from_percent(self.early_repay_remaining_interest_pct)
     }
 
 
@@ -1495,6 +1983,129 @@ impl ReserveConfig {
             .max()
             .expect("curve has a static >0 length")
     }
+
+
+    pub fn max_borrowing_utilization_rate(&self) -> Option<Fraction> {
+        if self.utilization_limit_block_borrowing_above_pct == 0 {
+            return None;
+        }
+        Some(Fraction::from_percent(
+            self.utilization_limit_block_borrowing_above_pct,
+        ))
+    }
+
+    pub fn protocol_take_rate(&self) -> Fraction {
+        Fraction::from_percent(self.protocol_take_rate_pct)
+    }
+
+    pub fn host_fixed_interest_rate(&self) -> Fraction {
+        Fraction::from_bps(self.host_fixed_interest_rate_bps)
+    }
+
+
+    pub fn protocol_order_execution_fee_rate(&self) -> Fraction {
+        Fraction::from_percent(self.protocol_order_execution_fee_pct)
+    }
+
+
+    pub fn from_customized(
+        source: &ReserveConfig,
+        customizations: ReserveConfigCustomizations,
+    ) -> Self {
+       
+        let &ReserveConfig {
+            status: _,
+            padding_deprecated_asset_tier: _,
+            host_fixed_interest_rate_bps,
+            min_deleveraging_bonus_bps,
+            block_ctoken_usage,
+            emergency_mode,
+            interest_rate_basis,
+            reserved_1: _,      
+            protocol_order_execution_fee_pct,
+            protocol_take_rate_pct,
+            protocol_liquidation_fee_pct,
+            loan_to_value_pct,
+            liquidation_threshold_pct,
+            min_liquidation_bonus_bps,
+            max_liquidation_bonus_bps,
+            bad_debt_liquidation_bonus_bps,
+            deleveraging_margin_call_period_secs,
+            deleveraging_threshold_decrease_bps_per_day,
+            fees,
+            borrow_rate_curve,
+            borrow_factor_pct,
+            deposit_limit: _,
+            borrow_limit: _, 
+            token_info,
+            deposit_withdrawal_cap,
+            debt_withdrawal_cap,
+            elevation_groups,
+            disable_usage_as_coll_outside_emode,
+            utilization_limit_block_borrowing_above_pct,
+            autodeleverage_enabled,
+            proposer_authority_locked: _,
+            borrow_limit_outside_elevation_group,
+            borrow_limit_against_this_collateral_in_elevation_group,
+            deleveraging_bonus_increase_bps_per_day,
+            debt_maturity_timestamp,
+            debt_term_seconds,
+            early_repay_remaining_interest_pct,
+            rewards_amount_per_accrual_unit: _,
+            permissioned_ops: _,
+        } = source;
+
+       
+        let ReserveConfigCustomizations {
+            overridden_fixed_rate_bps,
+            overridden_debt_term_seconds,
+            overridden_elevation_groups,
+        } = customizations;
+
+        Self {
+            status: ReserveStatus::Hidden.into(),
+            padding_deprecated_asset_tier: 0,    
+            host_fixed_interest_rate_bps,
+            min_deleveraging_bonus_bps,
+            block_ctoken_usage,
+            emergency_mode,
+            interest_rate_basis,
+            reserved_1: default_array(),
+            protocol_order_execution_fee_pct,
+            protocol_take_rate_pct,
+            protocol_liquidation_fee_pct,
+            loan_to_value_pct,
+            liquidation_threshold_pct,
+            min_liquidation_bonus_bps,
+            max_liquidation_bonus_bps,
+            bad_debt_liquidation_bonus_bps,
+            deleveraging_margin_call_period_secs,
+            deleveraging_threshold_decrease_bps_per_day,
+            fees,
+            borrow_rate_curve: overridden_fixed_rate_bps
+                .map(BorrowRateCurve::new_flat)
+                .unwrap_or(borrow_rate_curve),
+            borrow_factor_pct,
+            deposit_limit: 0,
+            borrow_limit: 0, 
+            token_info,
+            deposit_withdrawal_cap,
+            debt_withdrawal_cap,
+            elevation_groups: overridden_elevation_groups.unwrap_or(elevation_groups),
+            disable_usage_as_coll_outside_emode,
+            utilization_limit_block_borrowing_above_pct,
+            autodeleverage_enabled,
+            proposer_authority_locked: false as u8,
+            borrow_limit_outside_elevation_group,
+            borrow_limit_against_this_collateral_in_elevation_group,
+            deleveraging_bonus_increase_bps_per_day,
+            debt_maturity_timestamp,
+            debt_term_seconds: overridden_debt_term_seconds.unwrap_or(debt_term_seconds),
+            early_repay_remaining_interest_pct,
+            rewards_amount_per_accrual_unit: 0,
+            permissioned_ops: 0,
+        }
+    }
 }
 
 #[repr(u8)]
@@ -1509,6 +2120,7 @@ impl ReserveConfig {
     Clone,
     Copy,
 )]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum ReserveStatus {
     Active = 0,
     Obsolete = 1,
@@ -1765,7 +2377,7 @@ impl ReserveFees {
 
             let origination_fee_f = origination_fee_amount.max(minimum_fee.into());
             if origination_fee_f >= amount {
-                msg!("Borrow amount is too small to receive liquidity after fees");
+                xmsg!("Borrow amount is too small to receive liquidity after fees");
                 return err!(LendingError::BorrowTooSmall);
             }
 
@@ -1817,10 +2429,20 @@ pub enum FeeCalculation {
 
 
 
-pub fn approximate_compounded_interest(rate: Fraction, elapsed_slots: u64) -> Fraction {
-    let base = rate / u128::from(SLOTS_PER_YEAR);
 
-    match elapsed_slots {
+
+
+
+
+
+pub fn approximate_compounded_interest(rate: Fraction, duration: AccrualDuration) -> Fraction {
+    let AccrualDuration {
+        elapsed_units,
+        units_per_year,
+    } = duration;
+    let base = rate / u128::from(units_per_year);
+
+    match elapsed_units {
         0 => return Fraction::ONE,
         1 => return Fraction::ONE + base,
         2 => return (Fraction::ONE + base) * (Fraction::ONE + base),
@@ -1832,21 +2454,30 @@ pub fn approximate_compounded_interest(rate: Fraction, elapsed_slots: u64) -> Fr
         _ => (),
     }
 
-    let exp: u128 = elapsed_slots.into();
+    let exp: u128 = elapsed_units.into();
    
     let exp_minus_one = exp.wrapping_sub(1);
     let exp_minus_two = exp.wrapping_sub(2);
 
-    let base_power_two = base * base;
-    let base_power_three = base_power_two * base;
-
     let first_term = base * exp;
 
-    let second_term = (base_power_two * exp * exp_minus_one) / 2;
+    let second_term = (first_term * base * exp_minus_one) / 2;
 
-    let third_term = (base_power_three * exp * exp_minus_one * exp_minus_two) / 6;
+    let third_term = (second_term * base * exp_minus_two) / 3;
 
     Fraction::ONE + first_term + second_term + third_term
+}
+
+
+pub struct ReserveConfigCustomizations {
+
+    pub overridden_fixed_rate_bps: Option<u32>,
+
+
+    pub overridden_debt_term_seconds: Option<u64>,
+
+
+    pub overridden_elevation_groups: Option<[u8; 20]>,
 }
 
 

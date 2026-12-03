@@ -6,7 +6,6 @@ use anchor_lang::{
 use anchor_spl::{
     token,
     token::Token,
-    token_interface,
     token_interface::{Mint, TokenAccount, TokenInterface},
 };
 
@@ -16,15 +15,18 @@ use crate::{
     lending_market::{lending_checks, lending_operations},
     refresh_farms,
     state::{obligation::Obligation, LendingMarket, RedeemReserveCollateralAccounts, Reserve},
-    utils::{seeds, token_transfer, FatAccountLoader},
-    xmsg, LendingAction, LiquidateAndRedeemResult, ReserveFarmKind,
+    utils::{
+        permissioning::{check_permissions_and_strip, PermissionedOp},
+        seeds, token_transfer, FatAccountLoader,
+    },
+    xmsg, LendingAction, LiquidateAndRedeemResult, PostLiquidateRedeemResult, ReserveFarmKind,
 };
 
 
 pub fn process_v1(
     ctx: Context<LiquidateObligationAndRedeemReserveCollateral>,
     liquidity_amount: u64,
-    min_acceptable_received_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
     max_allowed_ltv_override_percent: u64,
 ) -> Result<()> {
     check_refresh_ixs!(
@@ -38,7 +40,7 @@ pub fn process_v1(
         ctx.accounts,
         ctx.remaining_accounts,
         liquidity_amount,
-        min_acceptable_received_liquidity_amount,
+        min_received_liquidity_amount,
         max_allowed_ltv_override_percent,
     )
 }
@@ -46,14 +48,14 @@ pub fn process_v1(
 pub fn process_v2(
     ctx: Context<LiquidateObligationAndRedeemReserveCollateralV2>,
     liquidity_amount: u64,
-    min_acceptable_received_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
     max_allowed_ltv_override_percent: u64,
 ) -> Result<()> {
     process_impl(
         &ctx.accounts.liquidation_accounts,
         ctx.remaining_accounts,
         liquidity_amount,
-        min_acceptable_received_liquidity_amount,
+        min_received_liquidity_amount,
         max_allowed_ltv_override_percent,
     )?;
     refresh_farms!(
@@ -78,7 +80,7 @@ fn process_impl(
     accounts: &LiquidateObligationAndRedeemReserveCollateral,
     remaining_accounts: &[AccountInfo],
     liquidity_amount: u64,
-    min_acceptable_received_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
     max_allowed_ltv_override_percent: u64,
 ) -> Result<()> {
     xmsg!(
@@ -107,6 +109,17 @@ fn process_impl(
     let lending_market_key = accounts.lending_market.key();
     let clock = &Clock::get()?;
 
+    let remaining_accounts = {
+        let repay_reserve = accounts.repay_reserve.load()?;
+        let withdraw_reserve = accounts.withdraw_reserve.load()?;
+        check_permissions_and_strip(
+            lending_market,
+            &[&repay_reserve, &withdraw_reserve],
+            PermissionedOp::LIQUIDATE,
+            remaining_accounts,
+        )?
+    };
+
    
 
     let max_allowed_ltv_override_pct_opt =
@@ -114,7 +127,7 @@ fn process_impl(
             if cfg!(feature = "staging") {
                 Some(max_allowed_ltv_override_percent)
             } else {
-                msg!("Warning! Attempting to set an ltv override outside the staging program");
+                xmsg!("Warning! Attempting to set an ltv override outside the staging program");
                 None
             }
         } else {
@@ -138,9 +151,13 @@ fn process_impl(
 
     let LiquidateAndRedeemResult {
         repay_amount,
-        withdraw_collateral_amount,
-        withdraw_amount,
-        total_withdraw_liquidity_amount,
+        redeem:
+            PostLiquidateRedeemResult {
+                protocol_fee_collateral,
+                liquidator_collateral,
+                liquidator_redeemed_collateral,
+                liquidator_redeemed_liquidity,
+            },
         ..
     } = lending_operations::liquidate_and_redeem(
         lending_market,
@@ -149,7 +166,7 @@ fn process_impl(
         obligation,
         clock,
         liquidity_amount,
-        min_acceptable_received_liquidity_amount,
+        min_received_liquidity_amount,
         max_allowed_ltv_override_pct_opt,
         remaining_accounts.iter().map(|a| {
             FatAccountLoader::try_from(a).expect("Remaining account is not a valid deposit reserve")
@@ -166,18 +183,37 @@ fn process_impl(
         accounts.repay_reserve_liquidity_mint.decimals,
     )?;
 
-    token_transfer::withdraw_obligation_collateral_transfer(
-        accounts.collateral_token_program.to_account_info(),
-        accounts.user_destination_collateral.to_account_info(),
-        accounts
-            .withdraw_reserve_collateral_supply
-            .to_account_info(),
-        accounts.lending_market_authority.to_account_info(),
-        authority_signer_seeds,
-        withdraw_amount,
-    )?;
+   
+   
+    if protocol_fee_collateral != 0 {
+        token_transfer::burn_reserve_collateral_fee(
+            accounts.collateral_token_program.to_account_info(),
+            accounts.withdraw_reserve_collateral_mint.to_account_info(),
+            accounts
+                .withdraw_reserve_collateral_supply
+                .to_account_info(),
+            accounts.lending_market_authority.to_account_info(),
+            authority_signer_seeds,
+            protocol_fee_collateral,
+        )?;
+    }
 
-    if let Some((withdraw_liquidity_amount, protocol_fee)) = total_withdraw_liquidity_amount {
+   
+    if liquidator_collateral != 0 {
+        token_transfer::withdraw_obligation_collateral_transfer(
+            accounts.collateral_token_program.to_account_info(),
+            accounts.user_destination_collateral.to_account_info(),
+            accounts
+                .withdraw_reserve_collateral_supply
+                .to_account_info(),
+            accounts.lending_market_authority.to_account_info(),
+            authority_signer_seeds,
+            liquidator_collateral,
+        )?;
+    }
+
+   
+    if liquidator_redeemed_collateral != 0 {
         token_transfer::redeem_reserve_collateral_transfer(
             accounts.collateral_token_program.to_account_info(),
             accounts.withdraw_liquidity_token_program.to_account_info(),
@@ -189,30 +225,18 @@ fn process_impl(
             accounts.user_destination_liquidity.to_account_info(),
             accounts.lending_market_authority.to_account_info(),
             authority_signer_seeds,
-            withdraw_collateral_amount,
-            withdraw_liquidity_amount,
+            liquidator_redeemed_collateral,
+            liquidator_redeemed_liquidity,
             accounts.withdraw_reserve_liquidity_mint.decimals,
         )?;
+    }
 
-       
-        token_interface::transfer_checked(
-            CpiContext::new(
-                accounts.withdraw_liquidity_token_program.to_account_info(),
-                token_interface::TransferChecked {
-                    from: accounts.user_destination_liquidity.to_account_info(),
-                    to: accounts
-                        .withdraw_reserve_liquidity_fee_receiver
-                        .to_account_info(),
-                    authority: accounts.liquidator.to_account_info(),
-                    mint: accounts.withdraw_reserve_liquidity_mint.to_account_info(),
-                },
-            ),
-            protocol_fee,
-            accounts.withdraw_reserve_liquidity_mint.decimals,
-        )?;
+   
+   
+    if liquidator_redeemed_collateral != 0 {
         let withdraw_reserve = &accounts.withdraw_reserve.load()?;
 
-        let net_withdrawal_amount = if accounts
+        let withdraw_action = if accounts
             .withdraw_reserve_liquidity_supply
             .to_account_info()
             .key
@@ -221,9 +245,9 @@ fn process_impl(
                 .to_account_info()
                 .key
         {
-            withdraw_liquidity_amount as i64 - repay_amount as i64
+            LendingAction::net_of(repay_amount, liquidator_redeemed_liquidity)
         } else {
-            withdraw_liquidity_amount as i64
+            LendingAction::Subtractive(liquidator_redeemed_liquidity)
         };
 
         lending_checks::post_transfer_vault_balance_liquidity_reserve_checks(
@@ -232,7 +256,7 @@ fn process_impl(
             withdraw_reserve.total_available_liquidity_amount(),
             initial_withdraw_reserve_token_balance,
             initial_withdraw_reserve_available_amount,
-            LendingAction::subtractive_signed(net_withdrawal_amount),
+            withdraw_action,
         )?;
     }
     let repay_reserve = &accounts.repay_reserve.load()?;
@@ -245,7 +269,7 @@ fn process_impl(
             .repay_reserve_liquidity_supply
             .to_account_info()
             .key
-        || total_withdraw_liquidity_amount.is_none()
+        || liquidator_redeemed_collateral == 0
     {
         lending_checks::post_transfer_vault_balance_liquidity_reserve_checks(
             token::accessor::amount(&accounts.repay_reserve_liquidity_supply.to_account_info())
@@ -314,10 +338,13 @@ pub struct LiquidateObligationAndRedeemReserveCollateral<'info> {
         address = withdraw_reserve.load()?.liquidity.supply_vault
     )]
     pub withdraw_reserve_liquidity_supply: Box<InterfaceAccount<'info, TokenAccount>>,
-    #[account(mut,
-        address = withdraw_reserve.load()?.liquidity.fee_vault,
-    )]
-    pub withdraw_reserve_liquidity_fee_receiver: Box<InterfaceAccount<'info, TokenAccount>>,
+    /// CHECK: Deprecated and unused - the liquidation protocol fee now accrues to the withdraw
+
+
+
+
+
+    pub withdraw_reserve_liquidity_fee_receiver: Option<AccountInfo<'info>>,
 
     #[account(mut)]
     pub user_source_liquidity: Box<InterfaceAccount<'info, TokenAccount>>,

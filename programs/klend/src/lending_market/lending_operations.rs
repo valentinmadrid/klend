@@ -2,11 +2,11 @@ use std::{
     cell::RefMut,
     cmp::min,
     mem::size_of,
-    ops::{Add, Div, Mul},
+    ops::{Add, Deref},
 };
 
 use anchor_lang::{err, prelude::*, require, solana_program::clock::Slot, Result};
-use solana_program::clock::{self, Clock};
+use solana_program::clock::Clock;
 
 use crate::{
     approximate_compounded_interest,
@@ -17,30 +17,42 @@ use crate::{
         utils::{
             calculate_market_value_from_liquidity_amount,
             calculate_obligation_collateral_market_value,
-            calculate_obligation_liquidity_market_value, check_elevation_group_borrowing_enabled,
-            check_non_elevation_group_borrowing_enabled,
-            check_obligation_collateral_deposit_reserve,
+            calculate_obligation_liquidity_market_value, check_borrow_possible,
+            check_elevation_group_borrowing_enabled, check_obligation_collateral_deposit_reserve,
             check_obligation_fully_refreshed_and_not_null,
-            check_obligation_liquidity_borrow_reserve, check_same_elevation_group,
-            get_elevation_group, get_max_ltv_and_liquidation_threshold,
+            check_obligation_liquidity_borrow_reserve, check_repay_possible,
+            check_same_elevation_group, get_elevation_group, get_max_ltv_and_liquidation_threshold,
             post_borrow_obligation_invariants, post_deposit_obligation_invariants,
             post_repay_obligation_invariants, post_withdraw_obligation_invariants,
-            update_elevation_group_debt_trackers_on_repay,
         },
         withdrawal_cap_operations::utils::{add_to_withdrawal_accum, sub_from_withdrawal_accum},
     },
     liquidation_operations, obligation_order_operations,
-    state::{CalculateBorrowResult, CalculateLiquidationResult, CalculateRepayResult, Reserve},
+    obligation_order_operations::{
+        calculate_order_execution_bonus_rate, DeleverageExecution, OpportunityType, OrderExecution,
+        OrderOpportunity,
+    },
+    state::{
+        AccrualDuration, CalculateBorrowResult, CalculateLiquidationResult, CalculateRepayResult,
+        InterestRateBasis, Reserve,
+    },
     utils::{
-        consts::NO_DELEVERAGING_MARKER, AnyAccountLoader, BigFraction, Fraction, GetPriceResult,
-        IterExt, ELEVATION_GROUP_NONE, PROGRAM_VERSION,
+        accounts::is_default_array,
+        consts::{MAX_DEBT_TERM_SECONDS, MAX_DELEVERAGING_BPS_PER_DAY, NO_DELEVERAGING_MARKER},
+        seeds::pda,
+        AnyAccountLoader, BigFraction, Fraction, GetPriceResult, IterExt, ELEVATION_GROUP_NONE,
+        MAX_TEN_POW_EXPONENT, PROGRAM_VERSION, SECONDS_PER_YEAR,
     },
     withdraw_ticket::WithdrawTicket,
-    xmsg, BorrowSize, DepositLiquidityResult, ElevationGroup, LendingError, LendingMarket,
-    LiquidateAndRedeemResult, LiquidateObligationResult, LiquidationReason, LtvMaxWithdrawalCheck,
-    MaxReservesAsCollateralCheck, Obligation, PriceStatusFlags, RedeemCollateralOptions,
-    ReferrerTokenState, RefreshObligationBorrowsResult, RefreshObligationDepositsResult,
-    ReserveStatus, TicketedWithdrawResult, UpdateConfigMode, WithdrawResult,
+    xmsg, AllowedRolloverTime, BorrowSize, DepositLiquidityResult, ElevationGroup,
+    ExecuteDeleverageOrderResult, ExecuteObligationOrderResult, FixedTermBorrowRolloverConfig,
+    FixedTermRolloverResult, LendingError, LendingMarket, LiquidateAndRedeemResult,
+    LiquidateObligationResult, LtvMaxWithdrawalCheck, MaxReservesAsCollateralCheck, Obligation,
+    ObligationConfigUpdateSubject, ObligationLiquidity, PostLiquidateRedeemResult,
+    PriceStatusFlags, RedeemCollateralOptions, ReferrerTokenState, RefreshObligationBorrowsResult,
+    RefreshObligationDepositsResult, RepayAndWithdrawRedeemResult, RepayObligationLiquidityResult,
+    ReserveConfig, ReserveConfigCustomizations, ReserveStatus, RolloverMode,
+    TicketedWithdrawResult, UpdateConfigMode, UpdateObligationConfigMode, WithdrawResult,
 };
 
 pub fn refresh_reserve(
@@ -48,14 +60,27 @@ pub fn refresh_reserve(
     clock: &Clock,
     price: Option<GetPriceResult>,
     referral_fee_bps: u16,
+    reserve_rewards_max_apr_bps: u16,
 ) -> Result<()> {
-    let slot = clock.slot;
+   
+    let duration = AccrualDuration::since(
+        reserve.config.get_interest_rate_basis(),
+        &reserve.last_update,
+        clock,
+    )?;
 
    
-    reserve.accrue_interest(slot, referral_fee_bps)?;
+    reserve.accrue_interest(duration, referral_fee_bps)?;
 
    
-    let price_status = if let Some(GetPriceResult {
+    reserve.distribute_rewards(duration, reserve_rewards_max_apr_bps)?;
+
+   
+    let price_status = if reserve.config.is_emergency_mode() {
+       
+        reserve.liquidity.market_price_last_updated_ts = 0;
+        Some(PriceStatusFlags::empty())
+    } else if let Some(GetPriceResult {
         price,
         status,
         timestamp,
@@ -67,47 +92,22 @@ pub fn refresh_reserve(
         reserve.liquidity.market_price_last_updated_ts = timestamp;
 
         Some(status)
-    } else if !is_saved_price_age_valid(reserve, clock.unix_timestamp) {
-       
-        Some(PriceStatusFlags::empty())
-    } else {
-       
+    } else if reserve.last_update.get_slot() == clock.slot {
         None
+    } else {
+        Some(PriceStatusFlags::empty())
     };
 
    
-    reserve.last_update.update_slot(slot, price_status);
+    reserve.last_update.update(clock, price_status);
 
    
     reserve.config.reserved_1 = Default::default();
 
+   
+    refresh_reserve_limit_timestamps(reserve, u64::try_from(clock.unix_timestamp).unwrap());
+
     Ok(())
-}
-
-pub fn is_saved_price_age_valid(reserve: &Reserve, current_ts: clock::UnixTimestamp) -> bool {
-    let current_ts: u64 = current_ts.try_into().expect("Negative timestamp");
-    let price_last_updated_ts = reserve.liquidity.market_price_last_updated_ts;
-    let price_max_age = reserve.config.token_info.max_age_price_seconds;
-
-   
-    current_ts.saturating_sub(price_last_updated_ts) < price_max_age
-}
-
-pub fn is_price_refresh_needed(
-    reserve: &Reserve,
-    market: &LendingMarket,
-    current_ts: clock::UnixTimestamp,
-) -> bool {
-    let current_ts = current_ts as u64;
-    let price_last_updated_ts = reserve.liquidity.market_price_last_updated_ts;
-    let price_max_age = reserve.config.token_info.max_age_price_seconds;
-    let price_refresh_trigger_to_max_age_pct: u64 =
-        market.price_refresh_trigger_to_max_age_pct.into();
-    let price_refresh_trigger_to_max_age_secs =
-        price_max_age * price_refresh_trigger_to_max_age_pct / 100;
-
-   
-    current_ts.saturating_sub(price_last_updated_ts) >= price_refresh_trigger_to_max_age_secs
 }
 
 pub fn refresh_reserve_limit_timestamps(reserve: &mut Reserve, timestamp: u64) {
@@ -122,7 +122,7 @@ pub fn deposit_reserve_liquidity(
 ) -> Result<DepositLiquidityResult> {
    
     if liquidity_amount == 0 {
-        msg!("Liquidity amount provided cannot be zero");
+        xmsg!("Liquidity amount provided cannot be zero");
         return err!(LendingError::InvalidAmount);
     }
 
@@ -130,7 +130,7 @@ pub fn deposit_reserve_liquidity(
         .last_update
         .is_stale(clock.slot, PriceStatusFlags::NONE)?
     {
-        msg!("Reserve is stale and must be refreshed in the current slot");
+        xmsg!("Reserve is stale and must be refreshed in the current slot");
         return err!(LendingError::ReserveStale);
     }
 
@@ -145,7 +145,7 @@ pub fn deposit_reserve_liquidity(
     let new_reserve_liquidity_supply_f = liquidity_amount_f + reserve_liquidity_supply_f;
 
     if new_reserve_liquidity_supply_f > deposit_limit_f {
-        msg!(
+        xmsg!(
             "Cannot deposit liquidity above the reserve deposit limit. New total deposit: {} > limit: {}",
             new_reserve_liquidity_supply_f.to_display(),
             reserve.config.deposit_limit
@@ -153,10 +153,12 @@ pub fn deposit_reserve_liquidity(
         return err!(LendingError::DepositLimitExceeded);
     }
 
+    let current_timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+
     sub_from_withdrawal_accum(
         &mut reserve.config.deposit_withdrawal_cap,
         deposit_result.liquidity_amount,
-        u64::try_from(clock.unix_timestamp).unwrap(),
+        current_timestamp,
     )?;
 
     reserve.deposit_liquidity(
@@ -164,6 +166,7 @@ pub fn deposit_reserve_liquidity(
         deposit_result.collateral_amount,
     )?;
 
+    refresh_reserve_limit_timestamps(reserve, current_timestamp);
     reserve.last_update.mark_stale();
 
     Ok(deposit_result)
@@ -185,72 +188,21 @@ where
 {
    
     if borrow_size.is_zero() {
-        msg!("Liquidity amount provided cannot be zero");
+        xmsg!("Liquidity amount provided cannot be zero");
         return err!(LendingError::InvalidAmount);
     }
 
-    if borrow_reserve
-        .last_update
-        .is_stale(clock.slot, PriceStatusFlags::ALL_CHECKS)?
-    {
-        msg!(
-            "Borrow reserve is stale and must be refreshed in the current slot, price_status: {:08b}",
-            borrow_reserve.last_update.get_price_status().0
-        );
-        return err!(LendingError::ReserveStale);
-    }
-
-    if lending_market.is_borrowing_disabled() {
-        msg!("Borrowing is disabled");
-        return err!(LendingError::BorrowingDisabled);
-    }
-
-   
-   
-   
-    obligation.check_not_marked_for_deleveraging()?;
-
-    if obligation.has_obsolete_reserves() {
-        return err!(LendingError::ObligationInObsoleteReserve);
-    }
-
-    let current_timestamp = u64::try_from(clock.unix_timestamp).unwrap();
-
-   
-   
-   
-    if let Some(secs_since_debt_maturity_reached) = borrow_reserve
-        .config
-        .get_secs_since_debt_maturity_reached(current_timestamp)
-    {
-        msg!(
-            "Cannot borrow from a reserve that reached its debt maturity {} seconds ago",
-            secs_since_debt_maturity_reached
-        );
-        return err!(LendingError::ReserveDebtMaturityReached);
-    }
-
-    let current_utilization = borrow_reserve.liquidity.utilization_rate();
-    let reserve_liquidity_borrowed_f = borrow_reserve.liquidity.total_borrow();
-    let borrow_limit_f = Fraction::from(borrow_reserve.config.borrow_limit);
-    let remaining_reserve_capacity = borrow_limit_f.saturating_sub(reserve_liquidity_borrowed_f);
-
-    check_obligation_fully_refreshed_and_not_null(obligation, clock.slot)?;
+    check_borrow_possible(lending_market, borrow_reserve, obligation, clock)?;
 
     let remaining_borrow_value = obligation.remaining_borrow_value();
     if remaining_borrow_value == Fraction::ZERO {
-        msg!("Remaining borrow value is zero");
+        xmsg!("Remaining borrow value is zero");
         return err!(LendingError::BorrowTooLarge);
     }
 
-    check_same_elevation_group(obligation, borrow_reserve)?;
-
-    check_elevation_group_borrowing_enabled(lending_market, obligation)?;
-    check_non_elevation_group_borrowing_enabled(obligation)?;
-
    
-    if remaining_reserve_capacity == Fraction::ZERO {
-        msg!("Borrow reserve is at full capacity");
+    if borrow_reserve.remaining_borrow_capacity() == Fraction::ZERO {
+        xmsg!("Borrow reserve is at full capacity");
         return err!(LendingError::BorrowLimitExceeded);
     }
 
@@ -262,14 +214,13 @@ where
     } = borrow_reserve.calculate_borrow(
         borrow_size,
         remaining_borrow_value,
-        remaining_reserve_capacity,
         lending_market.referral_fee_bps,
         obligation.elevation_group != ELEVATION_GROUP_NONE,
         referrer_token_state.is_some(),
     )?;
 
     let borrow_amount = borrow_amount_f.to_ceil();
-    msg!(
+    xmsg!(
         "Requested: {:?}, calculated: borrow_amount_f {}, receive_amount {}",
         borrow_size,
         borrow_amount_f.to_display(),
@@ -284,9 +235,11 @@ where
     )?;
 
     if receive_amount == 0 {
-        msg!("Borrow amount is too small to receive liquidity after fees");
+        xmsg!("Borrow amount is too small to receive liquidity after fees");
         return err!(LendingError::BorrowTooSmall);
     }
+
+    check_below_reserve_utilization_limit(borrow_reserve, borrow_amount_f)?;
 
     borrow_reserve.borrow(borrow_amount_f, false)?;
     borrow_reserve.last_update.mark_stale();
@@ -298,25 +251,22 @@ where
 
     let borrow_index = {
        
-        let (obligation_liquidity, borrow_index) = obligation.find_or_add_liquidity_to_borrows(
-            borrow_reserve_pk,
-            cumulative_borrow_rate_bf,
-            current_timestamp,
-        )?;
+        let (obligation_liquidity, borrow_index) = obligation
+            .find_or_add_liquidity_to_borrows(borrow_reserve_pk, cumulative_borrow_rate_bf)?;
 
        
        
         if let Some(secs_since_debt_term_end) = obligation_liquidity
             .get_secs_since_reserve_debt_term_end(&borrow_reserve.config, current_timestamp)
         {
-            msg!(
+            xmsg!(
                 "Obligation borrow's debt term has been reached {} seconds ago, cannot borrow more",
                 secs_since_debt_term_end
             );
             return err!(LendingError::DebtReachedReserveDebtTerm);
         }
 
-        obligation_liquidity.borrow(borrow_amount_f);
+        obligation_liquidity.borrow(borrow_amount_f, current_timestamp);
 
         borrow_index
     };
@@ -338,21 +288,6 @@ where
     obligation.has_debt = 1;
     obligation.last_update.mark_stale();
 
-   
-    let new_utilization_rate = borrow_reserve.liquidity.utilization_rate();
-    let utilization_limit = borrow_reserve
-        .config
-        .utilization_limit_block_borrowing_above_pct;
-    if new_utilization_rate >= Fraction::from_percent(utilization_limit) && utilization_limit != 0 {
-        msg!(
-            "Borrowing above utilization rate is disabled, current {}, new {}, limit {}",
-            current_utilization.to_display(),
-            new_utilization_rate.to_display(),
-            utilization_limit
-        );
-        return err!(LendingError::BorrowingAboveUtilizationRateDisabled);
-    }
-
     let elevation_group = lending_market.get_elevation_group(obligation.elevation_group)?;
     utils::update_elevation_group_debt_trackers_on_borrow(
         borrow_amount,
@@ -368,9 +303,11 @@ where
         borrow_amount_f,
         obligation,
         borrow_reserve,
-        Fraction::from_bits(obligation.borrows[borrow_index].market_value_sf),
+        borrow_index,
         Fraction::from_bits(lending_market.min_net_value_in_obligation_sf),
     )?;
+
+    refresh_reserve_limit_timestamps(borrow_reserve, current_timestamp);
 
     Ok(CalculateBorrowResult {
         borrow_amount_f,
@@ -391,7 +328,7 @@ pub fn deposit_obligation_collateral(
 ) -> Result<()> {
    
     if collateral_amount == 0 {
-        msg!("Collateral amount provided cannot be zero");
+        xmsg!("Collateral amount provided cannot be zero");
         return err!(LendingError::InvalidAmount);
     }
 
@@ -399,7 +336,7 @@ pub fn deposit_obligation_collateral(
         .last_update
         .is_stale(slot, PriceStatusFlags::NONE)?
     {
-        msg!("Deposit reserve is stale and must be refreshed in the current slot");
+        xmsg!("Deposit reserve is stale and must be refreshed in the current slot");
         return err!(LendingError::ReserveStale);
     }
 
@@ -407,7 +344,7 @@ pub fn deposit_obligation_collateral(
         .last_update
         .is_stale(slot, PriceStatusFlags::NONE)?
     {
-        msg!("Obligation is stale and must be refreshed in the current slot");
+        xmsg!("Obligation is stale and must be refreshed in the current slot");
         return err!(LendingError::ObligationStale);
     }
 
@@ -415,7 +352,7 @@ pub fn deposit_obligation_collateral(
         && obligation.elevation_group == ELEVATION_GROUP_NONE
         && obligation.borrow_factor_adjusted_debt_value_sf > 0
     {
-        msg!("Deposit reserve is disabled for usage as collateral outside elevation group");
+        xmsg!("Deposit reserve is disabled for usage as collateral outside elevation group");
         return err!(LendingError::DepositDisabledOutsideElevationGroup);
     }
 
@@ -500,7 +437,7 @@ pub fn withdraw_obligation_collateral(
         .last_update
         .is_stale(slot, required_price_status)?
     {
-        msg!(
+        xmsg!(
             "Withdraw reserve is stale and must be refreshed in the current slot, price status: {:08b}",
             withdraw_reserve.last_update.get_price_status().0
         );
@@ -511,7 +448,7 @@ pub fn withdraw_obligation_collateral(
         .last_update
         .is_stale(slot, required_price_status)?
     {
-        msg!(
+        xmsg!(
             "Obligation is stale and must be refreshed in the current slot, price status: {:08b}",
             obligation.last_update.get_price_status().0
         );
@@ -549,7 +486,7 @@ pub fn withdraw_obligation_collateral(
             collateral.deposited_amount.min(collateral_amount)
         }
     } else if obligation.deposited_value_sf == 0 {
-        msg!("Obligation deposited value is zero");
+        xmsg!("Obligation deposited value is zero");
         return err!(LendingError::ObligationDepositsZero);
     } else {
         let max_withdraw_value = obligation.max_withdraw_value(
@@ -587,7 +524,7 @@ pub fn withdraw_obligation_collateral(
                 };
 
             if exceeds_max_withdraw_value {
-                msg!("Withdraw value cannot exceed maximum withdraw value, collateral_amount={}, collateral.deposited_amount={} withdraw_pct={}, collateral_value={}, max_withdraw_value={} withdraw_value={}",
+                xmsg!("Withdraw value cannot exceed maximum withdraw value, collateral_amount={}, collateral.deposited_amount={} withdraw_pct={}, collateral_value={}, max_withdraw_value={} withdraw_value={}",
                     collateral_amount,
                     collateral.deposited_amount,
                     withdraw_ratio.to_display(),
@@ -600,7 +537,7 @@ pub fn withdraw_obligation_collateral(
         };
 
         if withdraw_amount == 0 {
-            msg!("Withdraw amount is too small to transfer collateral");
+            xmsg!("Withdraw amount is too small to transfer collateral");
             return err!(LendingError::WithdrawTooSmall);
         }
         withdraw_amount
@@ -610,6 +547,10 @@ pub fn withdraw_obligation_collateral(
         collateral.borrowed_amount_against_this_collateral_in_elevation_group;
     let is_full_withdrawal = obligation.withdraw(withdraw_amount, collateral_index)?;
     obligation.last_update.mark_stale();
+    withdraw_reserve.last_update.mark_stale();
+   
+   
+   
 
     if is_full_withdrawal == WithdrawResult::Full {
         utils::update_elevation_group_debt_trackers_on_full_withdraw(
@@ -646,7 +587,7 @@ pub fn redeem_reserve_collateral(
 ) -> Result<u64> {
    
     if collateral_amount == 0 {
-        msg!("Collateral amount provided cannot be zero");
+        xmsg!("Collateral amount provided cannot be zero");
         return err!(LendingError::InvalidAmount);
     }
 
@@ -654,7 +595,7 @@ pub fn redeem_reserve_collateral(
         .last_update
         .is_stale(clock.slot, PriceStatusFlags::NONE)?
     {
-        msg!("Reserve is stale and must be refreshed in the current slot");
+        xmsg!("Reserve is stale and must be refreshed in the current slot");
         return err!(LendingError::ReserveStale);
     }
    
@@ -682,7 +623,7 @@ pub fn enqueue_to_withdraw(
     collateral_amount: u64,
 ) -> Result<u64> {
     if collateral_amount == 0 {
-        msg!("Cannot enqueue to withdraw a zero amount");
+        xmsg!("Cannot enqueue to withdraw a zero amount");
         return err!(LendingError::InvalidAmount);
     }
     check_min_withdraw_ticket_value(lending_market, reserve, collateral_amount)?;
@@ -736,9 +677,39 @@ pub fn withdraw_queued_liquidity(
     })
 }
 
+pub fn cancel_withdraw_ticket(
+    lending_market: &LendingMarket,
+    reserve: &mut Reserve,
+    withdraw_ticket: &mut WithdrawTicket,
+    collateral_amount_to_cancel: u64,
+) -> Result<u64> {
+   
+    if collateral_amount_to_cancel == 0 {
+        xmsg!("Cannot cancel 0 ctokens");
+        return err!(LendingError::InvalidAmount);
+    }
+    let amount_to_cancel = min(
+        collateral_amount_to_cancel,
+        withdraw_ticket.queued_collateral_amount,
+    );
+
+   
+    let remaining_collateral = withdraw_ticket.queued_collateral_amount - amount_to_cancel;
+    if remaining_collateral != 0 {
+        check_min_withdraw_ticket_value(lending_market, reserve, remaining_collateral)?;
+    }
+   
+
+   
+    withdraw_ticket.queued_collateral_amount = remaining_collateral;
+    reserve.withdraw_queue.dequeue(amount_to_cancel, false);
+
+    Ok(amount_to_cancel)
+}
+
 pub fn redeem_fees(reserve: &mut Reserve, slot: Slot) -> Result<u64> {
     if reserve.last_update.is_stale(slot, PriceStatusFlags::NONE)? {
-        msg!(
+        xmsg!(
             "reserve is stale and must be refreshed in the current slot, price status: {:08b}",
             reserve.last_update.get_price_status().0
         );
@@ -752,6 +723,9 @@ pub fn redeem_fees(reserve: &mut Reserve, slot: Slot) -> Result<u64> {
     }
 
     reserve.redeem_fees(withdraw_amount)?;
+   
+   
+   
     reserve.last_update.mark_stale();
 
     Ok(withdraw_amount)
@@ -765,44 +739,25 @@ pub fn repay_obligation_liquidity<'info, T>(
     repay_reserve_pk: Pubkey,
     lending_market: &LendingMarket,
     deposit_reserves_iter: impl Iterator<Item = T>,
-) -> Result<u64>
+) -> Result<RepayObligationLiquidityResult>
 where
     T: AnyAccountLoader<'info, Reserve>,
 {
    
     if liquidity_amount == 0 {
-        msg!("Liquidity amount provided cannot be zero");
+        xmsg!("Liquidity amount provided cannot be zero");
         return err!(LendingError::InvalidAmount);
     }
 
-    if repay_reserve
-        .last_update
-        .is_stale(clock.slot, PriceStatusFlags::NONE)?
-    {
-        msg!("Repay reserve is stale and must be refreshed in the current slot");
-        return err!(LendingError::ReserveStale);
-    }
-    if obligation
-        .last_update
-        .is_stale(clock.slot, PriceStatusFlags::NONE)?
-    {
-        msg!("Obligation is stale and must be refreshed in the current slot");
-        return err!(LendingError::ObligationStale);
-    }
-
-    let (liquidity, liquidity_index) =
-        obligation.find_liquidity_in_borrows_mut(repay_reserve_pk)?;
+    let (liquidity, liquidity_index) = obligation.find_liquidity_in_borrows(repay_reserve_pk)?;
     if liquidity.borrowed_amount_sf == 0 {
-        msg!("Liquidity borrowed amount is zero");
+        xmsg!("Liquidity borrowed amount is zero");
         return err!(LendingError::ObligationLiquidityEmpty);
     }
 
-   
+    check_repay_possible(repay_reserve, obligation, clock)?;
 
    
-    let cumulative_borrow_rate =
-        BigFraction::from(repay_reserve.liquidity.cumulative_borrow_rate_bsf);
-    liquidity.accrue_interest(cumulative_borrow_rate)?;
 
     let CalculateRepayResult {
         settle_amount,
@@ -810,17 +765,22 @@ where
     } = repay_reserve.calculate_repay(liquidity_amount, liquidity.borrowed_amount());
 
     if repay_amount == 0 {
-        msg!("Repay amount is too small to transfer liquidity");
+        xmsg!("Repay amount is too small to transfer liquidity");
         return err!(LendingError::RepayTooSmall);
     }
+
+    let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+
+    let early_repay_penalty =
+        liquidity.calculate_early_repay_penalty(repay_reserve, settle_amount, timestamp)?;
 
     sub_from_withdrawal_accum(
         &mut repay_reserve.config.debt_withdrawal_cap,
         repay_amount,
-        u64::try_from(clock.unix_timestamp).unwrap(),
+        timestamp,
     )?;
 
-    update_elevation_group_debt_trackers_on_repay(
+    utils::update_elevation_group_debt_trackers_on_repay(
         repay_amount,
         obligation,
         liquidity_index,
@@ -829,6 +789,13 @@ where
     )?;
 
     repay_reserve.liquidity.repay(repay_amount, settle_amount)?;
+
+    if early_repay_penalty > 0 {
+        repay_reserve
+            .liquidity
+            .accumulate_early_repay_penalty(early_repay_penalty)?;
+    }
+
     repay_reserve.last_update.mark_stale();
 
     obligation.repay(settle_amount, liquidity_index);
@@ -845,11 +812,16 @@ where
         settle_amount,
         obligation,
         repay_reserve,
-        Fraction::from_bits(obligation.borrows[liquidity_index].market_value_sf),
+        liquidity_index,
         Fraction::from_bits(lending_market.min_net_value_in_obligation_sf),
     )?;
 
-    Ok(repay_amount)
+    refresh_reserve_limit_timestamps(repay_reserve, timestamp);
+
+    Ok(RepayObligationLiquidityResult {
+        repay_amount,
+        early_repay_penalty,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,7 +829,7 @@ pub fn request_elevation_group<'info, T, U>(
     program_id: &Pubkey,
     obligation: &mut Obligation,
     lending_market: &LendingMarket,
-    slot: Slot,
+    clock: &Clock,
     new_elevation_group: u8,
     deposit_reserves_iter: impl Iterator<Item = T> + Clone,
     borrow_reserves_iter: impl Iterator<Item = T> + Clone,
@@ -869,7 +841,7 @@ where
 {
    
    
-    check_obligation_fully_refreshed_and_not_null(obligation, slot)?;
+    check_obligation_fully_refreshed_and_not_null(obligation, clock.slot)?;
 
    
     require!(
@@ -922,7 +894,7 @@ where
         program_id,
         obligation,
         lending_market,
-        slot,
+        clock,
         elevation_group,
         borrow_reserves_iter.clone(),
         &mut referrer_token_states_iter,
@@ -936,14 +908,14 @@ where
     } = refresh_obligation_deposits(
         obligation,
         lending_market,
-        slot,
+        clock.slot,
         elevation_group,
         deposit_reserves_iter.clone(),
         borrowed_amount_in_elevation_group,
     )?;
 
     if allowed_borrow_value < borrow_factor_adjusted_debt_value {
-        msg!("The obligation is not healthy enough to support the new elevation group");
+        xmsg!("The obligation is not healthy enough to support the new elevation group");
         return Err(
             error!(LendingError::UnhealthyElevationGroupLtv).with_values((
                 allowed_borrow_value.to_display(),
@@ -959,7 +931,7 @@ where
         deposited_value,
     )?;
 
-    msg!(
+    xmsg!(
         "Previous elevation group: {} . Requested elevation group for: {}",
         obligation.elevation_group,
         new_elevation_group
@@ -1003,6 +975,432 @@ fn check_min_withdraw_ticket_value(
     Ok(())
 }
 
+
+
+
+
+
+
+pub fn rollover_borrow_into_same_reserve(
+    market: &LendingMarket,
+    reserve_address: Pubkey,
+    reserve: &Reserve,
+    obligation: &mut Obligation,
+    clock: &Clock,
+) -> Result<()> {
+   
+    let (borrow, borrow_index) = obligation.find_liquidity_in_borrows(reserve_address)?;
+    check_rollover_possible(
+        market,
+        reserve_address,
+        reserve,
+        reserve_address,
+        reserve,
+        obligation,
+        borrow,
+        clock,
+    )?;
+    check_same_reserve_rollover_liquidity_available(reserve, borrow)?;
+    check_below_reserve_borrow_limit(reserve, Fraction::ZERO)?;
+    check_below_reserve_utilization_limit(reserve, Fraction::ZERO)?;
+    check_borrow_limit_outside_elevation_group_not_exceeded(reserve)?;
+
+   
+    let borrow = obligation.get_active_borrow_mut(borrow_index)?;
+    borrow.last_borrowed_at_timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+    borrow.borrowed_amount_at_expiration = 0;
+
+   
+    obligation.last_update.mark_stale();
+
+   
+    Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+pub fn rollover_borrow_into_different_reserve(
+    market: &LendingMarket,
+    source_reserve_address: Pubkey,
+    source_reserve: &mut Reserve,
+    target_reserve_address: Pubkey,
+    target_reserve: &mut Reserve,
+    obligation: &mut Obligation,
+    clock: &Clock,
+) -> Result<FixedTermRolloverResult> {
+   
+    let (source_borrow, source_borrow_index) =
+        obligation.find_liquidity_in_borrows(source_reserve_address)?;
+    check_rollover_possible(
+        market,
+        source_reserve_address,
+        source_reserve,
+        target_reserve_address,
+        target_reserve,
+        obligation,
+        source_borrow,
+        clock,
+    )?;
+
+   
+   
+    let full_borrow_amount = source_borrow.borrowed_amount();
+    let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+    let tokens_to_transfer_over = min(
+        target_reserve.borrowable_liquidity_amount_outside_elevation_group(timestamp)?,
+        full_borrow_amount.to_ceil(),
+    );
+
+   
+    let is_full_rollover = Fraction::from(tokens_to_transfer_over) >= full_borrow_amount;
+    if !is_full_rollover {
+        let rollover_value = calculate_market_value_from_liquidity_amount(
+            target_reserve,
+            Fraction::from(tokens_to_transfer_over),
+        );
+        if rollover_value < market.min_partial_rollover_value {
+            xmsg!(
+                "Partial rollover value {} below minimum {}",
+                rollover_value.to_display(),
+                market.min_partial_rollover_value
+            );
+            return err!(LendingError::PartialRolloverValueTooSmall);
+        }
+    }
+
+   
+    let borrowed_amount = Fraction::from(tokens_to_transfer_over);
+    let repaid_amount = min(borrowed_amount, full_borrow_amount);
+    let obligation_borrowed_amount_increase = borrowed_amount - repaid_amount;
+
+   
+    check_below_obligation_allowed_borrow_value(
+        obligation,
+        target_reserve,
+        obligation_borrowed_amount_increase,
+    )?;
+
+   
+   
+   
+   
+    sub_from_withdrawal_accum(
+        &mut source_reserve.config.debt_withdrawal_cap,
+        tokens_to_transfer_over,
+        timestamp,
+    )?;
+    add_to_withdrawal_accum(
+        &mut target_reserve.config.debt_withdrawal_cap,
+        tokens_to_transfer_over,
+        timestamp,
+    )?;
+
+   
+    source_reserve
+        .liquidity
+        .repay(tokens_to_transfer_over, repaid_amount)?;
+    target_reserve.borrow(borrowed_amount, false)?;
+
+   
+    let preserved_rollover_config = if preserves_rollover_config(source_borrow, target_reserve) {
+        source_borrow.fixed_term_borrow_rollover_config
+    } else {
+        FixedTermBorrowRolloverConfig::default()
+    };
+
+   
+    obligation.repay(repaid_amount, source_borrow_index);
+
+   
+    post_repay_obligation_invariants(
+        repaid_amount,
+        obligation,
+        source_reserve,
+        source_borrow_index,
+        Fraction::from_bits(market.min_net_value_in_obligation_sf),
+    )?;
+
+   
+    let (target_borrow, target_borrow_index) = obligation.find_or_add_liquidity_to_borrows(
+        target_reserve_address,
+        BigFraction::from(target_reserve.liquidity.cumulative_borrow_rate_bsf),
+    )?;
+    target_borrow.borrow(borrowed_amount, timestamp);
+    target_borrow.borrowed_amount_at_expiration = 0;
+    target_borrow.fixed_term_borrow_rollover_config = preserved_rollover_config;
+
+   
+    post_borrow_obligation_invariants(
+        obligation_borrowed_amount_increase,
+        obligation,
+        target_reserve,
+        target_borrow_index,
+        Fraction::from_bits(market.min_net_value_in_obligation_sf),
+    )?;
+
+   
+    utils::update_elevation_group_debt_trackers_on_rollover(
+        obligation,
+        tokens_to_transfer_over,
+        source_reserve,
+        target_reserve,
+        source_reserve_address,
+        target_borrow_index,
+    )?;
+
+   
+    obligation_order_operations::check_orders_supported_after_user_operation(obligation)?;
+
+    refresh_reserve_limit_timestamps(source_reserve, timestamp);
+    refresh_reserve_limit_timestamps(target_reserve, timestamp);
+
+   
+    source_reserve.last_update.mark_stale();
+    target_reserve.last_update.mark_stale();
+    obligation.last_update.mark_stale();
+
+   
+    Ok(FixedTermRolloverResult {
+        repaid_amount,
+        borrowed_amount,
+        tokens_to_transfer_over,
+    })
+}
+
+
+
+
+
+#[allow(clippy::too_many_arguments)]
+fn check_rollover_possible(
+    market: &LendingMarket,
+    source_reserve_address: Pubkey,
+    source_reserve: &Reserve,
+    target_reserve_address: Pubkey,
+    target_reserve: &Reserve,
+    obligation: &Obligation,
+    source_borrow: &ObligationLiquidity,
+    clock: &Clock,
+) -> Result<()> {
+   
+    if obligation.elevation_group != ELEVATION_GROUP_NONE {
+       
+       
+       
+       
+       
+       
+        xmsg!("Cannot rollover an obligation that is in an elevation group");
+        return err!(LendingError::RolloverNotSupportedInElevationGroup);
+    }
+
+   
+    check_repay_possible(source_reserve, obligation, clock)?;
+    check_borrow_possible(market, target_reserve, obligation, clock)?;
+
+   
+    if target_reserve.config.borrow_factor_pct != source_reserve.config.borrow_factor_pct {
+        xmsg!(
+            "Target reserve borrow factor ({}) is different from source reserve's ({})",
+            target_reserve.config.borrow_factor_pct,
+            source_reserve.config.borrow_factor_pct
+        );
+        return err!(LendingError::ObligationBorrowRolloverTargetReserveMismatch);
+    }
+
+   
+    let rollover_mode = source_borrow
+        .fixed_term_borrow_rollover_config
+        .resolve_rollover_mode(
+            &source_reserve.config,
+            &target_reserve.config,
+            u64::try_from(clock.unix_timestamp).unwrap(),
+        )?;
+
+   
+    match market.resolve_allowed_rollover_time(rollover_mode)? {
+        AllowedRolloverTime::Always => {
+           
+        }
+        AllowedRolloverTime::BeforeDebtExpiration(market_window_seconds) => {
+           
+            let window_seconds = if rollover_mode == RolloverMode::FromFixedToFixedTerm {
+                source_borrow
+                    .fixed_term_borrow_rollover_config
+                    .get_fixed_term_rollover_window_duration_seconds()
+                    .unwrap_or(market_window_seconds)
+            } else {
+                market_window_seconds
+            };
+            check_within_rollover_window(source_reserve, source_borrow, window_seconds, clock)?;
+        }
+    }
+
+   
+    if source_reserve_address != target_reserve_address {
+        if let Ok((existing_target_borrow, _)) =
+            obligation.find_liquidity_in_borrows(target_reserve_address)
+        {
+            check_rollover_into_existing_slot_possible(
+                source_borrow,
+                existing_target_borrow,
+                source_reserve,
+                target_reserve,
+            )?;
+        }
+    }
+
+   
+   
+   
+
+    Ok(())
+}
+
+
+
+fn preserves_rollover_config(
+    source_borrow: &ObligationLiquidity,
+    target_reserve: &Reserve,
+) -> bool {
+   
+    target_reserve.config.get_debt_term_seconds().is_some()
+       
+        || source_borrow.fixed_term_borrow_rollover_config.is_migration_to_fixed_enabled()
+}
+
+
+
+
+
+
+
+
+
+
+pub(crate) fn check_rollover_into_existing_slot_possible(
+    source_borrow: &ObligationLiquidity,
+    target_borrow: &ObligationLiquidity,
+    source_reserve: &Reserve,
+    target_reserve: &Reserve,
+) -> Result<()> {
+   
+    if source_borrow.fixed_term_borrow_rollover_config
+        != target_borrow.fixed_term_borrow_rollover_config
+    {
+        xmsg!("Source and target borrow slots have different rollover configs");
+        return err!(LendingError::ObligationBorrowRolloverConfigMismatch);
+    }
+
+   
+    match (
+        source_borrow.get_debt_term_end_timestamp(&source_reserve.config),
+        target_borrow.get_debt_term_end_timestamp(&target_reserve.config),
+    ) {
+        (Some(source_end_timestamp), Some(target_end_timestamp)) => {
+            if target_end_timestamp <= source_end_timestamp {
+                xmsg!(
+                    "Target borrow term end {} <= source borrow term end {}",
+                    target_end_timestamp,
+                    source_end_timestamp,
+                );
+                err!(LendingError::ObligationBorrowRolloverMustProlongDebtTerm)
+            } else {
+               
+               
+               
+                Ok(())
+            }
+        }
+        (None, Some(_target_end_timestamp)) => {
+           
+           
+           
+            Ok(())
+        }
+        (Some(_source_end_timestamp), None) => {
+           
+           
+            Ok(())
+        }
+        (None, None) => {
+            panic!("Unreachable: rollover from open- to open-term");
+        }
+    }
+}
+
+
+
+fn check_within_rollover_window(
+    source_reserve: &Reserve,
+    source_borrow: &ObligationLiquidity,
+    rollover_window_duration_seconds: u64,
+    clock: &Clock,
+) -> Result<()> {
+   
+    let Some(debt_term_end_timestamp) =
+        source_borrow.get_debt_term_end_timestamp(&source_reserve.config)
+    else {
+       
+        return err!(LendingError::ObligationBorrowRolloverNotApplicable);
+    };
+
+   
+    let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+    let seconds_until_debt_term_end = debt_term_end_timestamp.saturating_sub(timestamp);
+    if rollover_window_duration_seconds < seconds_until_debt_term_end {
+        xmsg!(
+            "Borrow debt term ends at {} (in {} seconds), outside the {} seconds rollover window",
+            debt_term_end_timestamp,
+            seconds_until_debt_term_end,
+            rollover_window_duration_seconds
+        );
+        return err!(LendingError::ObligationBorrowOutsideRolloverWindow);
+    }
+
+    Ok(())
+}
+
+
+
+
+
+fn check_same_reserve_rollover_liquidity_available(
+    reserve: &Reserve,
+    borrow: &ObligationLiquidity,
+) -> Result<()> {
+    let rollover_amount = borrow.borrowed_amount();
+   
+   
+   
+    let total_available_liquidity_after_repay =
+        Fraction::from(reserve.liquidity.total_available_amount) + rollover_amount;
+    let freely_available_liquidity_after_repay = total_available_liquidity_after_repay
+        .saturating_sub(Fraction::from(reserve.queued_liquidity_amount()));
+    if rollover_amount > freely_available_liquidity_after_repay {
+        xmsg!(
+            "Rolling over {} would exceed the target reserve's freely-available liquidity {}",
+            rollover_amount,
+            freely_available_liquidity_after_repay,
+        );
+        return err!(LendingError::InsufficientLiquidity);
+    }
+    Ok(())
+}
+
 fn check_min_withdrawn_queued_liquidity_value(
     lending_market: &LendingMarket,
     reserve: &Reserve,
@@ -1037,7 +1435,7 @@ fn check_ltv_not_worse_if_marked_for_deleveraging(
     if obligation.is_marked_for_deleveraging() {
         let resulting_ltv = resulting_borrow_factor_adjusted_debt_value / resulting_deposited_value;
         if resulting_ltv > initial_ltv {
-            msg!(
+            xmsg!(
                 "Obligation marked for deleveraging - cannot worsen its LTV from {} to {}",
                 initial_ltv,
                 resulting_ltv
@@ -1045,6 +1443,92 @@ fn check_ltv_not_worse_if_marked_for_deleveraging(
             return err!(LendingError::WorseLtvBlocked);
         }
     }
+    Ok(())
+}
+
+
+
+pub fn check_below_reserve_utilization_limit(
+    reserve: &Reserve,
+    borrow_amount: Fraction,
+) -> Result<()> {
+    let utilization_limit = reserve.config.utilization_limit_block_borrowing_above_pct;
+    if utilization_limit == 0 {
+        return Ok(());
+    }
+    let total_supply = reserve.liquidity.total_supply();
+   
+    let new_utilization_rate = if total_supply == Fraction::ZERO {
+        Fraction::ONE
+    } else {
+        (reserve.liquidity.total_borrow() + borrow_amount) / total_supply
+    };
+   
+    if new_utilization_rate >= Fraction::from_percent(utilization_limit) {
+        xmsg!(
+            "Borrowing above utilization rate is disabled, current {}, new {}, limit {}",
+            reserve.liquidity.utilization_rate().to_display(),
+            new_utilization_rate.to_display(),
+            utilization_limit
+        );
+        return err!(LendingError::BorrowingAboveUtilizationRateDisabled);
+    }
+    Ok(())
+}
+
+
+pub fn check_below_reserve_borrow_limit(reserve: &Reserve, borrow_amount: Fraction) -> Result<()> {
+    let new_total_borrow = reserve.liquidity.total_borrow() + borrow_amount;
+   
+    if new_total_borrow > Fraction::from(reserve.config.borrow_limit) {
+        xmsg!(
+            "Borrowing {} more would exceed the target reserve's limit {} (current: {})",
+            borrow_amount.to_display(),
+            reserve.config.borrow_limit,
+            reserve.liquidity.total_borrow().to_display()
+        );
+        return err!(LendingError::BorrowLimitExceeded);
+    }
+    Ok(())
+}
+
+
+
+
+
+
+fn check_borrow_limit_outside_elevation_group_not_exceeded(reserve: &Reserve) -> Result<()> {
+    if reserve.borrowed_amount_outside_elevation_group
+        > reserve.config.borrow_limit_outside_elevation_group
+    {
+        xmsg!(
+            "Borrowed amount outside elevation group {} exceeds the limit {}",
+            reserve.borrowed_amount_outside_elevation_group,
+            reserve.config.borrow_limit_outside_elevation_group,
+        );
+        return err!(LendingError::ElevationGroupBorrowLimitExceeded);
+    }
+    Ok(())
+}
+
+
+
+pub fn check_below_obligation_allowed_borrow_value(
+    obligation: &Obligation,
+    reserve: &Reserve,
+    borrowed_amount_increase: Fraction,
+) -> Result<()> {
+   
+    let borrowed_value_increase = reserve
+        .liquidity
+        .liquidity_amount_to_market_value(borrowed_amount_increase);
+    let bf_adjusted_borrowed_value_increase = borrowed_value_increase
+        * reserve.borrow_factor_f(obligation.elevation_group != ELEVATION_GROUP_NONE);
+    require_gte!(
+        obligation.remaining_borrow_value(),
+        bf_adjusted_borrowed_value_increase,
+        LendingError::BorrowTooLarge,
+    );
     Ok(())
 }
 
@@ -1201,7 +1685,8 @@ where
         let (coll_ltv_pct, coll_liquidation_threshold_pct) =
             get_max_ltv_and_liquidation_threshold(&deposit_reserve, elevation_group);
 
-        if market_value_f >= lending_market.min_value_skip_liquidation_ltv_checks
+       
+        if market_value_f > lending_market.min_value_skip_liquidation_ltv_checks
             && coll_liquidation_threshold_pct > 0
         {
             lowest_deposit_liquidation_ltv_threshold_pct =
@@ -1245,7 +1730,7 @@ pub fn refresh_obligation_borrows<'info, T, U>(
     program_id: &Pubkey,
     obligation: &mut Obligation,
     lending_market: &LendingMarket,
-    slot: u64,
+    clock: &Clock,
     elevation_group: Option<&ElevationGroup>,
     mut reserves_iter: impl Iterator<Item = T>,
     mut referrer_token_states_iter: impl Iterator<Item = U>,
@@ -1286,7 +1771,7 @@ where
             borrow_reserve,
             borrow_reserve_info_key,
             index,
-            slot,
+            clock.slot,
         )?;
 
         let cumulative_borrow_rate_bf =
@@ -1330,13 +1815,19 @@ where
             num_of_obsolete_reserves += 1;
         }
 
+        let referrer_fee_accrual_duration = AccrualDuration::since(
+            borrow_reserve.config.get_interest_rate_basis(),
+            &obligation.last_update,
+            clock,
+        )?;
+
         accumulate_referrer_fees(
             program_id,
             borrow_reserve_info_key,
             borrow_reserve,
             &obligation.referrer,
             lending_market.referral_fee_bps,
-            obligation.last_update.slots_elapsed(slot)?,
+            referrer_fee_accrual_duration,
             borrowed_amount_f,
             previous_borrowed_amount_f,
             obligation_has_referrer,
@@ -1351,7 +1842,8 @@ where
 
         let borrow_factor_f = borrow_reserve.borrow_factor_f(elevation_group.is_some());
 
-        if market_value_f >= lending_market.min_value_skip_liquidation_bf_checks {
+       
+        if market_value_f > lending_market.min_value_skip_liquidation_bf_checks {
             highest_borrow_factor_f = highest_borrow_factor_f.max(borrow_factor_f);
         }
 
@@ -1360,6 +1852,12 @@ where
             borrow_factor_adjusted_market_value.to_bits();
 
         borrow_factor_adjusted_debt_value += borrow_factor_adjusted_market_value;
+
+       
+        borrow.capture_borrowed_amount_at_expiration(
+            &borrow_reserve.config,
+            clock.unix_timestamp.try_into().unwrap(),
+        );
 
        
         obligation.has_debt = 1;
@@ -1398,7 +1896,6 @@ where
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn refresh_obligation<'info, T, U>(
     program_id: &Pubkey,
     obligation: &mut Obligation,
@@ -1429,7 +1926,7 @@ where
         program_id,
         obligation,
         lending_market,
-        slot,
+        clock,
         elevation_group,
         &mut borrow_reserves_iter,
         &mut referrer_token_states_iter,
@@ -1477,14 +1974,174 @@ where
     obligation.borrowing_disabled = borrowing_disabled.into();
     obligation.highest_borrow_factor_pct = highest_borrow_factor_pct;
 
-    obligation
-        .borrow_order
-        .clear_if_past_fillable_timestamp(timestamp);
+    obligation.clear_expired_borrow_orders(timestamp);
 
     let prices_state = deposits_prices_state.intersection(borrows_prices_state);
-    obligation.last_update.update_slot(slot, Some(prices_state));
+
+   
+    obligation.last_update.update(clock, Some(prices_state));
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn repay_and_withdraw_redeem<'info, T, U>(
+    lending_market: &LendingMarket,
+    repay_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    withdraw_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    obligation: &mut Obligation,
+    clock: &Clock,
+    repay_amount: u64,
+    withdraw_collateral_amount: u64,
+    deposit_reserves_iter: impl Iterator<Item = T> + Clone,
+    borrow_reserves_iter: impl Iterator<Item = T> + Clone,
+    referrer_token_states_iter: impl Iterator<Item = U> + Clone,
+) -> Result<RepayAndWithdrawRedeemResult>
+where
+    T: AnyAccountLoader<'info, Reserve>,
+    U: AnyAccountLoader<'info, ReferrerTokenState>,
+{
+   
+    require_gt!(
+        obligation.deposited_value_sf,
+        0,
+        LendingError::ObligationDepositsEmpty
+    );
+    let initial_ltv = obligation.loan_to_value();
+
+    let repay_reserve_key = repay_reserve.get_pubkey();
+    let withdraw_reserve_key = withdraw_reserve.get_pubkey();
+    let same_reserve = repay_reserve_key == withdraw_reserve_key;
+
+   
+    let RepayObligationLiquidityResult {
+        repay_amount,
+        early_repay_penalty,
+    } = repay_obligation_liquidity(
+        &mut *repay_reserve.get_mut()?,
+        obligation,
+        clock,
+        repay_amount,
+        repay_reserve_key,
+        lending_market,
+        deposit_reserves_iter.clone(),
+    )?;
+
+    let was_full_repay = obligation
+        .find_liquidity_index_in_borrows(repay_reserve_key)
+        .is_none();
+    let repay_in_deposits = obligation
+        .find_collateral_index_in_deposits(repay_reserve_key)
+        .is_some();
+
+   
+    if !was_full_repay || same_reserve || repay_in_deposits {
+        refresh_reserve(
+            &mut *repay_reserve.get_mut()?,
+            clock,
+            None,
+            lending_market.referral_fee_bps,
+            lending_market.reserve_rewards_max_apr_bps,
+        )?;
+    }
+
+   
+    let skipped_referrer_post_repay = (was_full_repay && obligation.has_referrer())
+        .then(|| pda::referrer_token_state(obligation.referrer, repay_reserve_key).0)
+        .unwrap_or_default();
+    refresh_obligation(
+        &crate::ID,
+        obligation,
+        lending_market,
+        clock,
+        deposit_reserves_iter.clone(),
+        borrow_reserves_iter
+            .clone()
+            .filter(move |l| !was_full_repay || l.get_pubkey() != repay_reserve_key),
+        referrer_token_states_iter
+            .clone()
+            .filter(move |l| l.get_pubkey() != skipped_referrer_post_repay),
+    )?;
+
+   
+    let withdraw_obligation_amount = withdraw_obligation_collateral(
+        lending_market,
+        &mut *withdraw_reserve.get_mut()?,
+        obligation,
+        withdraw_collateral_amount,
+        clock.slot,
+        withdraw_reserve_key,
+        LtvMaxWithdrawalCheck::LiquidationThreshold,
+    )?;
+
+   
+    refresh_reserve(
+        &mut *withdraw_reserve.get_mut()?,
+        clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
+
+   
+    let withdraw_liquidity_amount = redeem_reserve_collateral(
+        &mut *withdraw_reserve.get_mut()?,
+        withdraw_obligation_amount,
+        clock,
+        RedeemCollateralOptions::REGULAR,
+    )?;
+
+   
+    let obligation_closed =
+        obligation.is_active_deposits_empty() && obligation.is_active_borrows_empty();
+    if !obligation_closed {
+        let was_full_withdrawal = obligation
+            .find_collateral_in_deposits(withdraw_reserve_key)
+            .is_err();
+        let withdraw_in_borrows = obligation
+            .find_liquidity_in_borrows(withdraw_reserve_key)
+            .is_ok();
+
+        if !was_full_withdrawal || withdraw_in_borrows {
+            refresh_reserve(
+                &mut *withdraw_reserve.get_mut()?,
+                clock,
+                None,
+                lending_market.referral_fee_bps,
+                lending_market.reserve_rewards_max_apr_bps,
+            )?;
+        }
+
+        refresh_obligation(
+            &crate::ID,
+            obligation,
+            lending_market,
+            clock,
+            deposit_reserves_iter
+                .filter(move |l| !was_full_withdrawal || l.get_pubkey() != withdraw_reserve_key),
+            borrow_reserves_iter
+                .filter(move |l| !was_full_repay || l.get_pubkey() != repay_reserve_key),
+            referrer_token_states_iter
+                .filter(move |l| l.get_pubkey() != skipped_referrer_post_repay),
+        )?;
+
+        obligation.last_update.mark_stale();
+        let mut withdraw_reserve_mut = withdraw_reserve.get_mut()?;
+        withdraw_reserve_mut.last_update.mark_stale();
+        utils::post_repay_and_withdraw_obligation_enforcements(
+            obligation,
+            &withdraw_reserve_mut,
+            initial_ltv,
+        )?;
+    }
+
+    Ok(RepayAndWithdrawRedeemResult {
+        repay_amount,
+        early_repay_penalty,
+        withdraw_obligation_amount,
+        withdraw_liquidity_amount,
+        obligation_closed,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1495,7 +2152,7 @@ pub fn liquidate_and_redeem<'info, T>(
     obligation: &mut Obligation,
     clock: &Clock,
     liquidity_amount: u64,
-    min_acceptable_received_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
     max_allowed_ltv_override_pct_opt: Option<u64>,
     deposit_reserves_iter: impl Iterator<Item = T>,
 ) -> Result<LiquidateAndRedeemResult>
@@ -1522,22 +2179,21 @@ where
 
     let withdraw_reserve = &mut withdraw_reserve.get_mut()?;
 
-    let total_withdraw_liquidity_amount = post_liquidate_redeem(
+    let redeem = post_liquidate_redeem(
         withdraw_reserve,
         repay_amount,
         withdraw_amount,
         withdraw_collateral_amount,
         liquidation_bonus_rate,
-        liquidation_reason,
-        min_acceptable_received_liquidity_amount,
+        min_received_liquidity_amount,
         clock,
     )?;
 
     Ok(LiquidateAndRedeemResult {
         repay_amount,
         withdraw_amount,
-        total_withdraw_liquidity_amount,
-        withdraw_collateral_amount,
+        redeem,
+        liquidation_reason,
     })
 }
 
@@ -1560,6 +2216,7 @@ where
         lending_market.liquidation_max_debt_close_factor_pct,
         lending_market.max_liquidatable_debt_market_value_at_once
     );
+    let current_timestamp = u64::try_from(clock.unix_timestamp).unwrap();
    
     let repay_reserve_ref = repay_reserve.get()?;
     let withdraw_reserve_ref = withdraw_reserve.get()?;
@@ -1586,7 +2243,7 @@ where
     let (liquidity, liquidity_index) =
         obligation.find_liquidity_in_borrows(repay_reserve.get_pubkey())?;
     if liquidity.borrow_factor_adjusted_market_value_sf == 0 {
-        msg!("Obligation borrow value is zero");
+        xmsg!("Obligation borrow value is zero");
         return err!(LendingError::ObligationLiquidityEmpty);
     }
 
@@ -1594,7 +2251,7 @@ where
         obligation.position_of_collateral_in_deposits(withdraw_reserve.get_pubkey())?;
     let collateral = &obligation.deposits[collateral_index];
     if collateral.market_value_sf == 0 {
-        msg!("Obligation deposit value is zero");
+        xmsg!("Obligation deposit value is zero");
         return err!(LendingError::ObligationCollateralEmpty);
     }
 
@@ -1619,7 +2276,7 @@ where
         obligation,
         liquidity,
         collateral,
-        u64::try_from(clock.unix_timestamp).unwrap(),
+        current_timestamp,
         is_debt_reserve_highest_borrow_factor,
         is_collateral_reserve_lowest_liquidation_ltv,
         max_allowed_ltv_override_pct_opt,
@@ -1658,33 +2315,23 @@ where
             liquidity_index,
             collateral_index,
         )?;
-    }
 
-    if obligation.has_debt() {
-       
-        if let LiquidationReason::ObligationOrder(obligation_order_index) = liquidation_reason {
-           
-            let order = &mut obligation.obligation_orders[obligation_order_index];
-            order.consume(repay_amount);
-        }
+        refresh_reserve_limit_timestamps(&mut repay_reserve_ref_mut, current_timestamp);
     }
 
     let mut withdraw_reserve_ref_mut = withdraw_reserve.get_mut()?;
-    let withdraw_collateral_amount = {
-        refresh_reserve(
-            &mut withdraw_reserve_ref_mut,
-            clock,
-            None,
-            lending_market.referral_fee_bps,
-        )?;
-        let redeem_collateral_options = RedeemCollateralOptions::resolve(liquidation_reason);
-        let max_redeemable_collateral = if redeem_collateral_options.use_withdraw_queue {
-            withdraw_reserve_ref_mut.total_redeemable_collateral_amount()
-        } else {
-            withdraw_reserve_ref_mut.freely_redeemable_collateral_amount()
-        };
-        min(withdraw_amount, max_redeemable_collateral)
-    };
+    refresh_reserve(
+        &mut withdraw_reserve_ref_mut,
+        clock,
+        None,
+        lending_market.referral_fee_bps,
+        lending_market.reserve_rewards_max_apr_bps,
+    )?;
+    let withdraw_collateral_amount = min(
+        withdraw_amount,
+        withdraw_reserve_ref_mut.total_redeemable_collateral_amount(),
+    );
+
     if is_full_withdrawal {
         utils::update_elevation_group_debt_trackers_on_full_withdraw(
             previous_borrowed_amount_against_this_collateral_in_elevation_group,
@@ -1703,6 +2350,266 @@ where
     })
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_obligation_order<'info, T, U>(
+    lending_market: &LendingMarket,
+    collateral_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    debt_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    obligation: &mut Obligation,
+    clock: &Clock,
+    order_index: usize,
+    expected_opportunity_type: OpportunityType,
+    max_given_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
+    deposit_reserves_iter: impl Iterator<Item = T> + Clone,
+    borrow_reserves_iter: impl Iterator<Item = T> + Clone,
+    referrer_token_states_iter: impl Iterator<Item = U> + Clone,
+) -> Result<ExecuteObligationOrderResult>
+where
+    T: AnyAccountLoader<'info, Reserve>,
+    U: AnyAccountLoader<'info, ReferrerTokenState>,
+{
+   
+    if !lending_market.is_obligation_order_execution_enabled() {
+        return err!(LendingError::ObligationOrderExecutionDisabled);
+    }
+    utils::assert_order_execution_inputs_fresh(
+        collateral_reserve.get()?.deref(),
+        debt_reserve.get()?.deref(),
+        obligation,
+        clock.slot,
+    )?;
+    if obligation.deposited_value().is_zero() {
+        xmsg!("Cannot execute obligation order without any deposit");
+        return err!(LendingError::ObligationDepositsEmpty);
+    }
+
+   
+    let order = obligation
+        .obligation_orders
+        .get(order_index)
+        .ok_or_else(|| error!(LendingError::OrderIndexOutOfBounds))?;
+
+   
+    order.check_expected_opportunity_type(expected_opportunity_type)?;
+
+   
+    obligation_order_operations::validate_order(order)?;
+
+   
+    order.check_reserve_requirements(
+        debt_reserve.get()?.deref(),
+        collateral_reserve.get()?.deref(),
+        u64::try_from(clock.unix_timestamp).unwrap(),
+    )?;
+
+   
+    let condition_hit = order.condition().evaluate(
+        collateral_reserve.get()?.deref(),
+        debt_reserve.get()?.deref(),
+        obligation,
+    )?;
+
+   
+    let early_repay_penalty_rate = match order.opportunity() {
+        OrderOpportunity::Deleverage(_) => obligation
+            .find_liquidity_in_borrows(debt_reserve.get_pubkey())?
+            .0
+            .calculate_early_repay_penalty_rate(
+                debt_reserve.get()?.deref(),
+                u64::try_from(clock.unix_timestamp).unwrap(),
+            )?,
+    };
+
+   
+    let execution_bonus_rate = calculate_order_execution_bonus_rate(
+        order,
+        &condition_hit,
+        obligation.no_bf_loan_to_value(),
+        early_repay_penalty_rate,
+    );
+
+    xmsg!(
+        "Executing obligation order {}; condition {} hit with {}; opportunity {}; bonus rate {}; early repay penalty rate {}",
+        order_index,
+        order.condition(),
+        condition_hit,
+        order.opportunity(),
+        execution_bonus_rate.to_display(),
+        early_repay_penalty_rate.to_display(),
+    );
+
+   
+    let execution = order.opportunity().resolve(
+        collateral_reserve.get()?.deref(),
+        collateral_reserve.get_pubkey(),
+        debt_reserve.get_pubkey(),
+        obligation,
+        max_given_liquidity_amount,
+        min_received_liquidity_amount,
+        execution_bonus_rate,
+        early_repay_penalty_rate,
+    )?;
+
+   
+    match execution {
+        OrderExecution::Deleverage(amounts) => execute_deleverage_order(
+            lending_market,
+            collateral_reserve,
+            debt_reserve,
+            obligation,
+            clock,
+            order_index,
+            amounts,
+            deposit_reserves_iter,
+            borrow_reserves_iter,
+            referrer_token_states_iter,
+        )
+        .map(ExecuteObligationOrderResult::Deleverage),
+    }
+}
+
+fn consume_order_and_check_min_execution(
+    obligation: &mut Obligation,
+    order_index: usize,
+    executed_debt_amount: u64,
+    consumed_entire_order: bool,
+    cleared_borrow_or_deposit: bool,
+    lending_market: &LendingMarket,
+    debt_reserve: &Reserve,
+) -> Result<()> {
+   
+    if !obligation.has_debt() {
+        return Ok(());
+    }
+
+   
+    let order = &mut obligation.obligation_orders[order_index];
+    let remaining_ordered_debt_amount = if consumed_entire_order {
+        order.consume_fully()
+    } else {
+        order.consume(executed_debt_amount)
+    };
+
+   
+    obligation_order_operations::check_obligation_order_min_execution_value(
+        cleared_borrow_or_deposit,
+        lending_market,
+        debt_reserve,
+        executed_debt_amount,
+        remaining_ordered_debt_amount,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_deleverage_order<'info, T, U>(
+    lending_market: &LendingMarket,
+    collateral_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    debt_reserve: &impl AnyAccountLoader<'info, Reserve>,
+    obligation: &mut Obligation,
+    clock: &Clock,
+    order_index: usize,
+    amounts: DeleverageExecution,
+    deposit_reserves_iter: impl Iterator<Item = T> + Clone,
+    borrow_reserves_iter: impl Iterator<Item = T> + Clone,
+    referrer_token_states_iter: impl Iterator<Item = U> + Clone,
+) -> Result<ExecuteDeleverageOrderResult>
+where
+    T: AnyAccountLoader<'info, Reserve>,
+    U: AnyAccountLoader<'info, ReferrerTokenState>,
+{
+   
+    let DeleverageExecution {
+        repay_amount,
+        withdraw_collateral_amount,
+        protocol_fee,
+        consumed_entire_order,
+    } = amounts;
+
+   
+    let RepayAndWithdrawRedeemResult {
+        repay_amount: actual_repay_amount,
+        early_repay_penalty,
+        withdraw_obligation_amount: actual_withdraw_collateral_amount,
+        withdraw_liquidity_amount,
+        obligation_closed,
+    } = repay_and_withdraw_redeem(
+        lending_market,
+        debt_reserve,
+        collateral_reserve,
+        obligation,
+        clock,
+        repay_amount,
+        withdraw_collateral_amount,
+        deposit_reserves_iter,
+        borrow_reserves_iter,
+        referrer_token_states_iter,
+    )?;
+
+   
+    require_eq!(repay_amount, actual_repay_amount);
+    require_eq!(
+        withdraw_collateral_amount,
+        actual_withdraw_collateral_amount
+    );
+
+   
+    let cleared_borrow_or_deposit = obligation
+        .find_liquidity_index_in_borrows(debt_reserve.get_pubkey())
+        .is_none()
+        || obligation
+            .find_collateral_index_in_deposits(collateral_reserve.get_pubkey())
+            .is_none();
+
+   
+    consume_order_and_check_min_execution(
+        obligation,
+        order_index,
+        repay_amount,
+        consumed_entire_order,
+        cleared_borrow_or_deposit,
+        lending_market,
+        debt_reserve.get()?.deref(),
+    )?;
+
+    xmsg!(
+        "pnl: executor repaid {} and withdrew {} (of which {} is the protocol fee)",
+        repay_amount,
+        withdraw_liquidity_amount,
+        protocol_fee,
+    );
+
+    Ok(ExecuteDeleverageOrderResult {
+        repay_amount,
+        early_repay_penalty,
+        withdraw_collateral_amount,
+        withdraw_liquidity_amount,
+        protocol_fee,
+        obligation_closed,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_liquidate_redeem(
     withdraw_reserve: &mut Reserve,
@@ -1710,70 +2617,97 @@ pub(crate) fn post_liquidate_redeem(
     withdraw_amount: u64,
     withdraw_collateral_amount: u64,
     liquidation_bonus_rate: Fraction,
-    liquidation_reason: LiquidationReason,
-    min_acceptable_received_liquidity_amount: u64,
+    min_received_liquidity_amount: u64,
     clock: &Clock,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<PostLiquidateRedeemResult> {
    
-    if withdraw_collateral_amount != 0 {
-        let withdraw_liquidity_amount = redeem_reserve_collateral(
-            withdraw_reserve,
-            withdraw_collateral_amount,
-            clock,
-            RedeemCollateralOptions::resolve(liquidation_reason),
-        )?;
-        let protocol_liquidation_fee_pct = match liquidation_reason {
-            LiquidationReason::LtvExceeded
-            | LiquidationReason::IndividualDeleveraging
-            | LiquidationReason::MarketWideDeleveraging
-            | LiquidationReason::ReserveDebtMaturityReached
-            | LiquidationReason::ObligationBorrowDebtTermReached => {
-                withdraw_reserve.config.protocol_liquidation_fee_pct
-            }
-            LiquidationReason::ObligationOrder(_) => {
-                withdraw_reserve.config.protocol_order_execution_fee_pct
-            }
-        };
-        let protocol_liquidation_fee = liquidation_operations::calculate_protocol_liquidation_fee(
-            withdraw_liquidity_amount,
+   
+   
+    let exchange_rate = withdraw_reserve.collateral_exchange_rate();
+
+   
+   
+    let protocol_fee_collateral = min(
+        liquidation_operations::calculate_protocol_liquidation_fee(
+            withdraw_amount,
             liquidation_bonus_rate,
-            protocol_liquidation_fee_pct,
-        );
-        let net_withdraw_liquidity_amount = withdraw_liquidity_amount - protocol_liquidation_fee;
-        xmsg!(
-            "pnl: Liquidator repaid {} and withdrew {} collateral with fees {}",
-            repay_amount,
-            net_withdraw_liquidity_amount,
-            protocol_liquidation_fee
-        );
+            withdraw_reserve.config.protocol_liquidation_fee_pct,
+        ),
+        withdraw_amount,
+    );
+    let liquidator_collateral = withdraw_amount - protocol_fee_collateral;
 
-        if net_withdraw_liquidity_amount < min_acceptable_received_liquidity_amount {
-            return err!(LendingError::LiquidationRewardTooSmall);
-        }
-
-       
-        Ok(Some((withdraw_liquidity_amount, protocol_liquidation_fee)))
+   
+   
+   
+    let liquidator_redeemed_collateral = min(liquidator_collateral, withdraw_collateral_amount);
+    let liquidator_redeemed_liquidity = if liquidator_redeemed_collateral != 0 {
+        redeem_reserve_collateral(
+            withdraw_reserve,
+            liquidator_redeemed_collateral,
+            clock,
+            RedeemCollateralOptions::FOR_LIQUIDATION,
+        )?
     } else {
-        let theoretical_withdraw_liquidity_amount = withdraw_reserve
-            .collateral_exchange_rate()
-            .collateral_to_liquidity(withdraw_amount);
+        0
+    };
 
-        if theoretical_withdraw_liquidity_amount < min_acceptable_received_liquidity_amount {
-            return err!(LendingError::LiquidationRewardTooSmall);
-        }
-
-        xmsg!(
-            "pnl: Liquidator repaid {} and withdrew {} ctokens",
-            repay_amount,
-            withdraw_amount
+   
+   
+   
+   
+    if protocol_fee_collateral != 0 {
+        let protocol_fee_liquidity =
+            exchange_rate.fraction_collateral_to_liquidity(Fraction::from(protocol_fee_collateral));
+        withdraw_reserve.collateral.burn(protocol_fee_collateral)?;
+        withdraw_reserve
+            .liquidity
+            .add_liquidation_protocol_fee(protocol_fee_liquidity)?;
+       
+       
+       
+        withdraw_reserve.last_update.mark_stale();
+       
+        refresh_reserve_limit_timestamps(
+            withdraw_reserve,
+            u64::try_from(clock.unix_timestamp).unwrap(),
         );
-        Ok(None)
     }
+
+   
+   
+   
+    let liquidator_kept_collateral = liquidator_collateral - liquidator_redeemed_collateral;
+    let liquidator_received_liquidity_equivalent = liquidator_redeemed_liquidity
+        + exchange_rate.collateral_to_liquidity(liquidator_kept_collateral);
+    if liquidator_received_liquidity_equivalent < min_received_liquidity_amount {
+        return err!(LendingError::LiquidationRewardTooSmall);
+    }
+
+    xmsg!(
+        "pnl: Liquidator repaid {} and received {} collateral ({} redeemed to {} liquidity); protocol fee {} collateral",
+        repay_amount,
+        liquidator_collateral,
+        liquidator_redeemed_collateral,
+        liquidator_redeemed_liquidity,
+        protocol_fee_collateral
+    );
+
+    Ok(PostLiquidateRedeemResult {
+        protocol_fee_collateral,
+        liquidator_collateral,
+        liquidator_redeemed_collateral,
+        liquidator_redeemed_liquidity,
+    })
 }
 
-pub fn flash_borrow_reserve_liquidity(reserve: &mut Reserve, liquidity_amount: u64) -> Result<()> {
+pub fn flash_borrow_reserve_liquidity(
+    reserve: &mut Reserve,
+    liquidity_amount: u64,
+    timestamp: u64,
+) -> Result<()> {
     if reserve.config.fees.flash_loan_fee_sf == u64::MAX {
-        msg!("Flash loans are disabled for this reserve");
+        xmsg!("Flash loans are disabled for this reserve");
         return err!(LendingError::FlashLoansDisabled);
     }
 
@@ -1792,6 +2726,9 @@ pub fn flash_borrow_reserve_liquidity(reserve: &mut Reserve, liquidity_amount: u
    
 
     reserve.borrow(liquidity_amount_f, true)?;
+   
+   
+    refresh_reserve_limit_timestamps(reserve, timestamp);
     reserve.last_update.mark_stale();
 
     Ok(())
@@ -1848,6 +2785,7 @@ pub fn socialize_loss<'info, T>(
     obligation: &mut Obligation,
     liquidity_amount: u64,
     slot: u64,
+    unix_timestamp: u64,
     deposit_reserves_iter: impl Iterator<Item = T>,
 ) -> Result<Fraction>
 where
@@ -1857,7 +2795,7 @@ where
         .last_update
         .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
     {
-        msg!(
+        xmsg!(
             "Reserve is stale and must be refreshed in the current slot, price status: {:08b}",
             reserve.last_update.get_price_status().0
         );
@@ -1868,7 +2806,7 @@ where
         .last_update
         .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
     {
-        msg!(
+        xmsg!(
             "Obligation is stale and must be refreshed in the current slot, price status: {:08b}",
             obligation.last_update.get_price_status().0
         );
@@ -1876,12 +2814,12 @@ where
     }
 
     if !obligation.is_active_deposits_empty() {
-        msg!("Obligation hasn't been fully liquidated!");
+        xmsg!("Obligation hasn't been fully liquidated!");
         return Err(LendingError::CannotSocializeObligationWithCollateral.into());
     }
 
     if obligation.is_active_deposits_empty() && obligation.is_active_borrows_empty() {
-        msg!("Obligation has no deposits or borrows");
+        xmsg!("Obligation has no deposits or borrows");
         return Err(LendingError::ObligationEmpty.into());
     }
 
@@ -1898,11 +2836,11 @@ where
     let forgive_amount_f = min(liquidity_amount_f, borrowed_amount_f);
 
     if forgive_amount_f >= reserve.liquidity.total_supply() {
-        msg!("Reserve becomes deprecated");
+        xmsg!("Reserve becomes deprecated");
         reserve.version = u64::MAX;
     }
 
-    msg!("Forgiving debt amount {}", forgive_amount_f.to_display());
+    xmsg!("Forgiving debt amount {}", forgive_amount_f.to_display());
 
     utils::update_elevation_group_debt_trackers_on_repay(
         forgive_amount_f.to_ceil(),
@@ -1913,6 +2851,7 @@ where
     )?;
 
     reserve.liquidity.forgive_debt(forgive_amount_f);
+    refresh_reserve_limit_timestamps(reserve, unix_timestamp);
     reserve.last_update.mark_stale();
 
     obligation.repay(forgive_amount_f, liquidity_index);
@@ -1934,21 +2873,21 @@ pub fn mark_obligation_for_deleveraging(
    
     if autodeleverage_target_ltv_pct == NO_DELEVERAGING_MARKER {
         if obligation.is_marked_for_deleveraging() {
-            msg!(
+            xmsg!(
                 "Unmarking deleveraged obligation (was started at timestamp {} with target LTV {}%)",
                 obligation.autodeleverage_margin_call_started_timestamp,
                 obligation.autodeleverage_target_ltv_pct
             );
             obligation.unmark_for_deleveraging()
         } else {
-            msg!("No-op unmarking of not-currently-marked obligation");
+            xmsg!("No-op unmarking of not-currently-marked obligation");
         }
         return Ok(());
     }
 
    
     if autodeleverage_target_ltv_pct > 100 {
-        msg!(
+        xmsg!(
             "Percentage outside valid range: {}",
             autodeleverage_target_ltv_pct
         );
@@ -1963,16 +2902,27 @@ pub fn mark_obligation_for_deleveraging(
    
    
     if lending_market.individual_autodeleverage_margin_call_period_secs == 0 {
-        msg!("Lending market is missing the `individual_autodeleverage_margin_call_period_secs` configuration");
+        xmsg!("Lending market is missing the `individual_autodeleverage_margin_call_period_secs` configuration");
         return err!(LendingError::InvalidConfig);
     }
 
    
-    msg!(
+    xmsg!(
         "Marking obligation for deleveraging with target LTV {}%",
         autodeleverage_target_ltv_pct
     );
     obligation.mark_for_deleveraging(timestamp, autodeleverage_target_ltv_pct);
+    Ok(())
+}
+
+pub fn clear_expired_borrow_orders_for_ownership_transfer(
+    obligation: &mut Obligation,
+    clock: &Clock,
+) -> Result<()> {
+    let timestamp = clock.unix_timestamp.try_into().expect("negative timestamp");
+
+    obligation.clear_expired_borrow_orders(timestamp);
+
     Ok(())
 }
 
@@ -1997,7 +2947,7 @@ pub fn accumulate_referrer_fees<'info, T>(
     borrow_reserve: &mut Reserve,
     obligation_referrer: &Pubkey,
     lending_market_referral_fee_bps: u16,
-    slots_elapsed: u64,
+    duration: AccrualDuration,
     borrowed_amount_f: Fraction,
     previous_borrowed_amount_f: Fraction,
     obligation_has_referrer: bool,
@@ -2020,17 +2970,14 @@ where
     }
 
    
-    let fixed_rate = approximate_compounded_interest(
-        Fraction::from_bps(borrow_reserve.config.host_fixed_interest_rate_bps),
-        slots_elapsed,
-    );
+    let fixed_rate =
+        approximate_compounded_interest(borrow_reserve.config.host_fixed_interest_rate(), duration);
     let net_new_debt = borrowed_amount_f - previous_borrowed_amount_f;
     let net_new_fixed_debt = previous_borrowed_amount_f * fixed_rate - previous_borrowed_amount_f;
-    if net_new_fixed_debt > net_new_debt {
-       
-        return Err(LendingError::CannotCalculateReferralAmountDueToSlotsMismatch.into());
-    }
-    let net_new_variable_debt_f = net_new_debt - net_new_fixed_debt;
+   
+   
+   
+    let net_new_variable_debt_f = net_new_debt.saturating_sub(net_new_fixed_debt);
 
    
     let referrer_fee_f = net_new_variable_debt_f * absolute_referral_rate;
@@ -2040,6 +2987,11 @@ where
         borrow_reserve.liquidity.pending_referrer_fees_sf,
     );
 
+   
+   
+   
+   
+   
     borrow_reserve.liquidity.pending_referrer_fees_sf -= referrer_fee_capped_sf;
 
     if obligation_has_referrer && lending_market_referral_fee_bps > 0 {
@@ -2081,7 +3033,7 @@ pub fn withdraw_referrer_fees(
         .last_update
         .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
     {
-        msg!(
+        xmsg!(
             "reserve is stale and must be refreshed in the current slot, price status: {:08b}",
             reserve.last_update.get_price_status().0
         );
@@ -2095,6 +3047,9 @@ pub fn withdraw_referrer_fees(
     }
 
     reserve.withdraw_referrer_fees(withdraw_amount, referrer_token_state)?;
+   
+   
+   
     reserve.last_update.mark_stale();
 
     Ok(withdraw_amount)
@@ -2152,9 +3107,13 @@ pub fn update_reserve_config(
         }
         UpdateConfigMode::UpdateDepositLimit => {
             config_items::for_named_field!(&mut reserve.config.deposit_limit).set(value)?;
+           
+            refresh_reserve_limit_timestamps(reserve, u64::try_from(clock.unix_timestamp).unwrap());
         }
         UpdateConfigMode::UpdateBorrowLimit => {
             config_items::for_named_field!(&mut reserve.config.borrow_limit).set(value)?;
+           
+            refresh_reserve_limit_timestamps(reserve, u64::try_from(clock.unix_timestamp).unwrap());
         }
         UpdateConfigMode::UpdateTokenInfoLowerHeuristic => {
             config_items::for_named_field!(&mut reserve.config.token_info.heuristic.lower)
@@ -2166,6 +3125,7 @@ pub fn update_reserve_config(
         }
         UpdateConfigMode::UpdateTokenInfoExpHeuristic => {
             config_items::for_named_field!(&mut reserve.config.token_info.heuristic.exp)
+                .validating(validations::check_lte(u64::from(MAX_TEN_POW_EXPONENT)))
                 .set(value)?;
         }
         UpdateConfigMode::UpdateTokenInfoTwapDivergence => {
@@ -2192,10 +3152,12 @@ pub fn update_reserve_config(
         }
         UpdateConfigMode::UpdateTokenInfoPriceMaxAge => {
             config_items::for_named_field!(&mut reserve.config.token_info.max_age_price_seconds)
+                .validating(validations::check_lte(SECONDS_PER_YEAR))
                 .set(value)?;
         }
         UpdateConfigMode::UpdateTokenInfoTwapMaxAge => {
             config_items::for_named_field!(&mut reserve.config.token_info.max_age_twap_seconds)
+                .validating(validations::check_lte(SECONDS_PER_YEAR))
                 .set(value)?;
         }
         UpdateConfigMode::UpdateScopePriceFeed => {
@@ -2287,7 +3249,7 @@ pub fn update_reserve_config(
             config_items::for_named_field!(
                 &mut reserve.config.deleveraging_threshold_decrease_bps_per_day
             )
-           
+            .validating(validations::check_lte(MAX_DELEVERAGING_BPS_PER_DAY))
             .set(value)?;
         }
         UpdateConfigMode::UpdateReserveStatus => {
@@ -2346,7 +3308,7 @@ pub fn update_reserve_config(
             config_items::for_named_field!(
                 &mut reserve.config.deleveraging_bonus_increase_bps_per_day
             )
-           
+            .validating(validations::check_lte(MAX_DELEVERAGING_BPS_PER_DAY))
             .set(value)?;
         }
         UpdateConfigMode::UpdateMinDeleveragingBonusBps => {
@@ -2356,7 +3318,7 @@ pub fn update_reserve_config(
         }
         UpdateConfigMode::UpdateDebtMaturityTimestamp => {
             config_items::for_named_field!(&mut reserve.config.debt_maturity_timestamp)
-                .validating(|timestamp| check_not_set_in_the_past(*timestamp, clock))
+                .validating(|timestamp| utils::check_not_set_in_the_past(*timestamp, clock))
                 .set(value)?;
         }
         UpdateConfigMode::UpdateProposerAuthorityLock => {
@@ -2377,10 +3339,41 @@ pub fn update_reserve_config(
                 })
                 .set(value)?;
         }
+        UpdateConfigMode::UpdateEarlyRepayRemainingInterestPct => {
+            config_items::for_named_field!(&mut reserve.config.early_repay_remaining_interest_pct)
+                .validating(validations::check_valid_pct)
+                .set(value)?;
+        }
         UpdateConfigMode::UpdateBlockCTokenUsage => {
             config_items::for_named_field!(&mut reserve.config.block_ctoken_usage)
                 .validating(validations::check_bool)
                 .set(value)?;
+        }
+        UpdateConfigMode::UpdateReserveEmergencyMode => {
+            config_items::for_named_field!(&mut reserve.config.emergency_mode)
+                .validating(validations::check_bool)
+                .set(value)?;
+        }
+        UpdateConfigMode::UpdateRewardsAmountPerAccrualUnit => {
+            config_items::for_named_field!(&mut reserve.config.rewards_amount_per_accrual_unit)
+                .set(value)?;
+        }
+        UpdateConfigMode::UpdateReservePermissionedOps => {
+            config_items::for_named_field!(&mut reserve.config.permissioned_ops)
+                .validating(validations::check_valid_permissioned_ops)
+                .rendering(renderings::as_permissioned_ops_bitflags)
+                .set(value)?;
+        }
+        UpdateConfigMode::UpdateInterestRateBasis => {
+            config_items::for_named_field!(&mut reserve.config.interest_rate_basis)
+                .representing_u8_enum::<InterestRateBasis>()
+                .set(value)?;
+
+           
+            if reserve.config.get_interest_rate_basis() == InterestRateBasis::Legacy {
+                xmsg!("Cannot set a legacy interest rate basis");
+                return err!(LendingError::InvalidConfig);
+            }
         }
         UpdateConfigMode::DeprecatedUpdateFeesReferralFeeBps
         | UpdateConfigMode::DeprecatedUpdateMultiplierSideBoost
@@ -2397,6 +3390,34 @@ pub fn update_reserve_config(
     Ok(())
 }
 
+pub fn clone_reserve_config(
+    source_reserve: &Reserve,
+    target_reserve: &mut Reserve,
+    customizations: ReserveConfigCustomizations,
+) -> Result<()> {
+   
+   
+    if source_reserve.config.get_interest_rate_basis() == InterestRateBasis::Legacy {
+        xmsg!("Cannot clone from a reserve using legacy interest rate basis");
+        return err!(LendingError::InvalidConfig);
+    }
+
+    target_reserve.config = ReserveConfig::from_customized(&source_reserve.config, customizations);
+
+    if source_reserve.lending_market != target_reserve.lending_market
+        && !is_default_array(&target_reserve.config.elevation_groups)
+    {
+        xmsg!(
+            "Cannot clone from {} into different market {} reserve config with elevation groups {:?}",
+            source_reserve.lending_market, target_reserve.lending_market, target_reserve.config.elevation_groups
+        );
+        return err!(LendingError::InvalidConfig);
+    }
+
+    Ok(())
+}
+
+
 
 
 fn check_debt_term_not_shortened_on_reserve_having_borrows(
@@ -2404,6 +3425,17 @@ fn check_debt_term_not_shortened_on_reserve_having_borrows(
     new_debt_term_seconds: Option<u64>,
     reserve_has_borrows: bool,
 ) -> Result<()> {
+   
+    if let Some(new_debt_term_seconds) = new_debt_term_seconds {
+        if new_debt_term_seconds > MAX_DEBT_TERM_SECONDS {
+            xmsg!(
+                "Cannot set a debt term of {} seconds, above the maximum of {} seconds",
+                new_debt_term_seconds,
+                MAX_DEBT_TERM_SECONDS
+            );
+            return err!(LendingError::InvalidConfig);
+        }
+    }
     if !reserve_has_borrows {
         return Ok(());
     }
@@ -2411,14 +3443,14 @@ fn check_debt_term_not_shortened_on_reserve_having_borrows(
         return Ok(());
     };
     let Some(previous_debt_term_seconds) = previous_debt_term_seconds else {
-        msg!(
+        xmsg!(
             "Cannot introduce debt term of {} seconds on a reserve with active borrows",
             new_debt_term_seconds
         );
         return err!(LendingError::InvalidConfig);
     };
     if new_debt_term_seconds < previous_debt_term_seconds {
-        msg!(
+        xmsg!(
             "Cannot shorten the debt term from {} seconds down to {} seconds on a reserve with active borrows",
             previous_debt_term_seconds, new_debt_term_seconds
         );
@@ -2427,16 +3459,87 @@ fn check_debt_term_not_shortened_on_reserve_having_borrows(
     Ok(())
 }
 
-
-fn check_not_set_in_the_past(subject_timestamp: u64, clock: &Clock) -> Result<()> {
-    let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
-    if subject_timestamp != 0 && subject_timestamp < timestamp {
-        msg!(
-            "Timestamp must not be set in the past; got {} < current timestamp {}",
-            subject_timestamp,
-            timestamp
-        );
-        return err!(LendingError::InvalidConfig);
+pub fn update_obligation_config(
+    obligation: &mut Obligation,
+    market: &LendingMarket,
+    subject: ObligationConfigUpdateSubject,
+    mode: UpdateObligationConfigMode,
+    value: &[u8],
+) -> Result<()> {
+    xmsg!(
+        "Updating {:?} with mode {:?} and value {:?}",
+        subject,
+        mode,
+        value
+    );
+    match mode {
+        UpdateObligationConfigMode::FixedTermRolloverEnabled => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.auto_rollover_enabled)
+                .named("fixed_term_borrow_rollover_config.auto_rollover_enabled")
+                .validating(validations::check_bool)
+                .set(value)?;
+            if rollover_config.is_auto_rollover_enabled() {
+                utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+            }
+        }
+        UpdateObligationConfigMode::FixedTermRolloverMaxBorrowRateBps => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.max_borrow_rate_bps)
+                .named("fixed_term_borrow_rollover_config.max_borrow_rate_bps")
+                .set(value)?;
+            utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+        }
+        UpdateObligationConfigMode::FixedTermRolloverMinDebtTermSeconds => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.min_debt_term_seconds)
+                .named("fixed_term_borrow_rollover_config.min_debt_term_seconds")
+                .set(value)?;
+            utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+        }
+        UpdateObligationConfigMode::FixedTermRolloverOpenTermAllowed => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.open_term_allowed)
+                .named("fixed_term_borrow_rollover_config.open_term_allowed")
+                .validating(validations::check_bool)
+                .set(value)?;
+            utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+        }
+        UpdateObligationConfigMode::MigrationToFixedEnabled => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.migration_to_fixed_enabled)
+                .named("fixed_term_borrow_rollover_config.migration_to_fixed_enabled")
+                .validating(validations::check_bool)
+                .set(value)?;
+            if rollover_config.is_migration_to_fixed_enabled() {
+                utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+            }
+        }
+        UpdateObligationConfigMode::FixedTermRolloverWindowDurationDays => {
+            let rollover_config = &mut obligation
+                .find_liquidity_in_borrows_mut(subject.borrow_reserve_address()?)?
+                .0
+                .fixed_term_borrow_rollover_config;
+            config_items::for_field(&mut rollover_config.fixed_term_rollover_window_duration_days)
+                .named("fixed_term_borrow_rollover_config.fixed_term_rollover_window_duration_days")
+                .set(value)?;
+            utils::check_enabled_rollover_config_integrity(market, rollover_config)?;
+        }
     }
     Ok(())
 }
@@ -2466,7 +3569,7 @@ pub mod utils {
             accounts::has_ata_address, borsh_deserialize, ELEVATION_GROUP_NONE, FULL_BPS,
             MAX_NUM_ELEVATION_GROUPS,
         },
-        ElevationGroup, ObligationCollateral, ObligationLiquidity,
+        ElevationGroup, FixedTermBorrowRolloverConfig, ObligationCollateral, ObligationLiquidity,
     };
 
     pub(crate) fn repay_and_withdraw_from_obligation_post_liquidation(
@@ -2479,11 +3582,11 @@ pub mod utils {
         collateral_index: usize,
     ) -> Result<()> {
         if repay_amount == 0 {
-            msg!("Liquidation is too small to transfer liquidity");
+            xmsg!("Liquidation is too small to transfer liquidity");
             return err!(LendingError::LiquidationTooSmall);
         }
         if withdraw_amount == 0 {
-            msg!("Liquidation is too small to receive collateral");
+            xmsg!("Liquidation is too small to receive collateral");
             return err!(LendingError::LiquidationTooSmall);
         }
 
@@ -2504,9 +3607,10 @@ pub mod utils {
         reserve: &Reserve,
         liquidity_amount: Fraction,
     ) -> Fraction {
-        let mint_decimal_factor = u128::from(reserve.liquidity.mint_factor());
-        let market_price = reserve.liquidity.get_market_price();
-        liquidity_amount.mul(market_price).div(mint_decimal_factor)
+       
+        reserve
+            .liquidity
+            .liquidity_amount_to_market_value(liquidity_amount)
     }
 
     pub(crate) fn calculate_obligation_collateral_market_value(
@@ -2540,7 +3644,7 @@ pub mod utils {
         slot: u64,
     ) -> Result<()> {
         if deposit.deposit_reserve != deposit_reserve_pk {
-            msg!(
+            xmsg!(
                 "Deposit reserve of collateral {} does not match the deposit reserve provided",
                 index
             );
@@ -2552,7 +3656,7 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::NONE)?
         {
-            msg!(
+            xmsg!(
                 "Deposit reserve {} provided for collateral {} is stale and must be refreshed in the current slot. Last Update {:?}",
                 deposit.deposit_reserve,
                 index,
@@ -2562,7 +3666,7 @@ pub mod utils {
         }
 
         if deposit_reserve.version != PROGRAM_VERSION as u64 {
-            msg!(
+            xmsg!(
                 "Deposit reserve {} provided for collateral {} has been deprecated.",
                 deposit.deposit_reserve,
                 index,
@@ -2581,7 +3685,7 @@ pub mod utils {
         slot: u64,
     ) -> Result<()> {
         if borrow.borrow_reserve != borrow_reserve_pk {
-            msg!(
+            xmsg!(
                 "Borrow reserve of liquidity {} does not match the borrow reserve provided",
                 index
             );
@@ -2593,7 +3697,7 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::NONE)?
         {
-            msg!(
+            xmsg!(
                 "Borrow reserve {} provided for liquidity {} is stale
                 and must be refreshed in the current slot. Last Update {:?}",
                 borrow.borrow_reserve,
@@ -2604,7 +3708,7 @@ pub mod utils {
         }
 
         if borrow_reserve.version != PROGRAM_VERSION as u64 {
-            msg!(
+            xmsg!(
                 "Borrow reserve {} provided for liquidity {} has been deprecated.",
                 borrow.borrow_reserve,
                 index,
@@ -2771,30 +3875,22 @@ pub mod utils {
                 let prev_borrowed_amounts_against_this_reserve_in_elevation_groups =
                     deposit_reserve.borrowed_amounts_against_this_reserve_in_elevation_groups
                         [elevation_group_index];
-                let new_borrowed_amounts_against_this_reserve_in_elevation_groups =
-                    prev_borrowed_amounts_against_this_reserve_in_elevation_groups
-                        .checked_add(new_borrowed_amount)
-                        .ok_or_else(|| error!(LendingError::ElevationGroupBorrowLimitExceeded))?;
-
-                msg!("Refreshed debt in elevation group reserve {} before {prev_borrowed_amounts_against_this_reserve_in_elevation_groups} after {new_borrowed_amounts_against_this_reserve_in_elevation_groups} limit {debt_limit}",
+               
+                xmsg!("Refreshing debt in elevation group reserve {} before {prev_borrowed_amounts_against_this_reserve_in_elevation_groups} adding {new_borrowed_amount} limit {debt_limit}",
                     obligation_deposit.deposit_reserve,
                 );
 
-                require_gte!(
-                    debt_limit,
-                    new_borrowed_amounts_against_this_reserve_in_elevation_groups,
-                    LendingError::ElevationGroupBorrowLimitExceeded
-                );
-                deposit_reserve.borrowed_amounts_against_this_reserve_in_elevation_groups
-                    [elevation_group_index] =
-                    new_borrowed_amounts_against_this_reserve_in_elevation_groups;
+                deposit_reserve.add_debt_against_this_reserve_in_elevation_group(
+                    elevation_group_index,
+                    new_borrowed_amount,
+                )?;
 
                 obligation_deposit.borrowed_amount_against_this_collateral_in_elevation_group +=
                     new_borrowed_amount;
             }
         } else {
             let borrow_limit = borrow_reserve.config.borrow_limit_outside_elevation_group;
-            msg!(
+            xmsg!(
                 "Last refreshed borrows (outside elevation group) {}",
                 borrow_reserve.borrowed_amount_outside_elevation_group
             );
@@ -2846,7 +3942,7 @@ pub mod utils {
                     [elevation_group_index];
                 let new_debt_amount = pre_debt_amount.saturating_sub(repay_amount);
 
-                msg!("Refreshed debt in elevation group reserve {} before {pre_debt_amount} after {new_debt_amount} limit {debt_limit}",
+                xmsg!("Refreshed debt in elevation group reserve {} before {pre_debt_amount} after {new_debt_amount} limit {debt_limit}",
                     obligation_deposit.deposit_reserve,
                 );
                 deposit_reserve.borrowed_amounts_against_this_reserve_in_elevation_groups
@@ -2861,7 +3957,7 @@ pub mod utils {
                 .borrowed_amount_outside_elevation_group
                 .saturating_sub(repay_amount);
 
-            msg!(
+            xmsg!(
                 "Last refreshed borrows (outside elevation group) {}",
                 borrow_reserve.borrowed_amount_outside_elevation_group
             );
@@ -2904,8 +4000,12 @@ pub mod utils {
             let total_borrowed = total_borrowed
                 .ok_or_else(|| error!(LendingError::ObligationElevationGroupMultipleDebtReserve))?;
 
-            deposit_reserve.borrowed_amounts_against_this_reserve_in_elevation_groups
-                [elevation_group_index] += total_borrowed;
+           
+           
+            deposit_reserve.add_debt_against_this_reserve_in_elevation_group(
+                elevation_group_index,
+                total_borrowed,
+            )?;
             obligation_collateral.borrowed_amount_against_this_collateral_in_elevation_group =
                 total_borrowed;
         }
@@ -2932,6 +4032,58 @@ pub mod utils {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    pub fn update_elevation_group_debt_trackers_on_rollover(
+        obligation: &mut Obligation,
+        tokens_moved_over: u64,
+        source_borrow_reserve: &mut Reserve,
+        target_borrow_reserve: &mut Reserve,
+        source_borrow_reserve_address: Pubkey,
+        target_borrow_index: usize,
+    ) -> Result<()> {
+       
+        source_borrow_reserve.borrowed_amount_outside_elevation_group = source_borrow_reserve
+            .borrowed_amount_outside_elevation_group
+            .saturating_sub(tokens_moved_over);
+
+       
+        target_borrow_reserve.borrowed_amount_outside_elevation_group += tokens_moved_over;
+
+       
+       
+       
+       
+        if let Ok((source_borrow, _index)) =
+            obligation.find_liquidity_in_borrows_mut(source_borrow_reserve_address)
+        {
+            source_borrow.borrowed_amount_outside_elevation_groups = source_borrow
+                .borrowed_amount_outside_elevation_groups
+                .saturating_sub(tokens_moved_over);
+        }
+
+       
+        let target_borrow = &mut obligation.borrows[target_borrow_index];
+        target_borrow.borrowed_amount_outside_elevation_groups += tokens_moved_over;
+
+        Ok(())
+    }
+
+
+
     pub fn clear_obligation_orders_if_no_debt(obligation: &mut Obligation) {
         if !obligation.has_debt() {
             let obligation_had_orders = obligation_order_operations::remove_all_orders(obligation);
@@ -2939,6 +4091,98 @@ pub mod utils {
                 xmsg!("All obligation's debts were cleared; removing all its orders");
             }
         }
+    }
+
+
+
+
+
+
+    pub fn check_borrow_possible(
+        market: &LendingMarket,
+        reserve: &Reserve,
+        obligation: &Obligation,
+        clock: &Clock,
+    ) -> Result<()> {
+       
+        if market.is_borrowing_disabled() {
+            return err!(LendingError::BorrowingDisabled);
+        }
+
+       
+        if reserve
+            .last_update
+            .is_stale(clock.slot, PriceStatusFlags::ALL_CHECKS)?
+        {
+            xmsg!(
+                "Borrow reserve is stale and must be refreshed in the current slot, price_status: {:08b}",
+                reserve.last_update.get_price_status().0
+            );
+            return err!(LendingError::ReserveStale);
+        }
+
+       
+        let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+        if let Some(secs_since_debt_maturity_reached) = reserve
+            .config
+            .get_secs_since_debt_maturity_reached(timestamp)
+        {
+            xmsg!(
+                "Cannot borrow from a reserve that reached its debt maturity {} seconds ago",
+                secs_since_debt_maturity_reached
+            );
+           
+           
+           
+            return err!(LendingError::ReserveDebtMaturityReached);
+        }
+
+       
+        obligation.check_not_marked_for_deleveraging()?;
+        if obligation.has_obsolete_reserves() {
+            return err!(LendingError::ObligationInObsoleteReserve);
+        }
+
+       
+        check_obligation_fully_refreshed_and_not_null(obligation, clock.slot)?;
+
+       
+        check_same_elevation_group(obligation, reserve)?;
+        check_elevation_group_borrowing_enabled(market, obligation)?;
+        check_non_elevation_group_borrowing_enabled(obligation)?;
+
+        Ok(())
+    }
+
+
+
+
+
+
+    pub fn check_repay_possible(
+        reserve: &Reserve,
+        obligation: &Obligation,
+        clock: &Clock,
+    ) -> Result<()> {
+       
+        if reserve
+            .last_update
+            .is_stale(clock.slot, PriceStatusFlags::NONE)?
+        {
+            xmsg!("Repay reserve is stale and must be refreshed in the current slot");
+            return err!(LendingError::ReserveStale);
+        }
+
+       
+        if obligation
+            .last_update
+            .is_stale(clock.slot, PriceStatusFlags::NONE)?
+        {
+            xmsg!("Obligation is stale and must be refreshed in the current slot");
+            return err!(LendingError::ObligationStale);
+        }
+
+        Ok(())
     }
 
     pub fn check_non_elevation_group_borrowing_enabled(obligation: &Obligation) -> Result<()> {
@@ -2979,7 +4223,7 @@ pub mod utils {
             / new_total_deposited_mv;
 
         if new_collateral_asset_mv > 0 && new_collateral_asset_mv < min_accepted_net_value {
-            msg!(
+            xmsg!(
                 "Obligation new collateral value after deposit {} for ${}",
                 new_collateral_asset_mv.to_display(),
                 reserve.token_symbol()
@@ -2991,7 +4235,7 @@ pub mod utils {
         if obligation.deposited_value_sf != 0 {
            
             if new_ltv > obligation.loan_to_value() {
-                msg!(
+                xmsg!(
                     "Obligation new LTV after deposit {} of {}",
                     new_ltv.to_display(),
                     reserve.token_symbol()
@@ -3022,7 +4266,7 @@ pub mod utils {
             let new_collateral_asset_mv = previous_collateral_asset_mv - asset_mv;
 
             if new_collateral_asset_mv > 0 && new_collateral_asset_mv < min_accepted_net_value {
-                msg!(
+                xmsg!(
                     "Obligation new collateral value after withdraw {} for {}",
                     new_collateral_asset_mv.to_display(),
                     reserve.token_symbol()
@@ -3032,7 +4276,7 @@ pub mod utils {
         }
 
         if new_total_deposited_mv == 0 && debt_value_bf > 0 {
-            msg!("Obligation is in a state where liabilities are bigger than the assets of the user debt mv: {}, deposited mv: {}",
+            xmsg!("Obligation is in a state where liabilities are bigger than the assets of the user debt mv: {}, deposited mv: {}",
                 debt_value_bf.to_display(),
                 new_total_deposited_mv.to_display()
             );
@@ -3046,7 +4290,7 @@ pub mod utils {
             if Fraction::from_bits(obligation.borrowed_assets_market_value_sf)
                 >= new_total_deposited_mv
             {
-                msg!(
+                xmsg!(
                     "Obligation new total deposited market value after withdraw {} of {}",
                     new_total_deposited_mv.to_display(),
                     reserve.token_symbol()
@@ -3067,7 +4311,7 @@ pub mod utils {
 
            
             if new_ltv >= new_unhealthy_ltv && new_ltv != 0 {
-                msg!(
+                xmsg!(
                     "Obligation new LTV/new unhealthy LTV after withdraw {:.2}/{:.2} of {}",
                     new_ltv.to_display(),
                     new_unhealthy_ltv.to_display(),
@@ -3108,12 +4352,12 @@ pub mod utils {
             let new_ltv = obligation.loan_to_value();
 
             if new_ltv > initial_ltv_before_repay {
-                msg!("Obligation new LTV/initial LTV after withdraw with permissive withdraw flag {}/{}", new_ltv.to_display(), initial_ltv_before_repay.to_display());
+                xmsg!("Obligation new LTV/initial LTV after withdraw with permissive withdraw flag {}/{}", new_ltv.to_display(), initial_ltv_before_repay.to_display());
                 return err!(LendingError::WorseLtvBlocked);
             }
 
             if new_ltv >= new_unhealthy_ltv {
-                msg!(
+                xmsg!(
                     "Obligation new LTV/new unhealthy LTV after withdrawal {}/{}",
                     new_ltv.to_display(),
                     new_unhealthy_ltv.to_display()
@@ -3123,7 +4367,7 @@ pub mod utils {
         }
 
         if new_total_deposited_mv == 0 && debt_value > 0 {
-            msg!(
+            xmsg!(
                 "Obligation is in a state where liabilities are bigger than the assets of the user debt mv: {}, deposited mv: {}",
                 debt_value.to_display(),
                 new_total_deposited_mv.to_display()
@@ -3165,12 +4409,12 @@ pub mod utils {
             let new_ltv = obligation.loan_to_value();
 
             if new_ltv > initial_ltv {
-                msg!("Obligation new LTV/initial LTV after withdraw with permissive withdraw flag {}/{}", new_ltv.to_display(), initial_ltv.to_display());
+                xmsg!("Obligation new LTV/initial LTV after withdraw with permissive withdraw flag {}/{}", new_ltv.to_display(), initial_ltv.to_display());
                 return err!(LendingError::WorseLtvBlocked);
             }
 
             if new_ltv >= new_unhealthy_ltv {
-                msg!(
+                xmsg!(
                     "Obligation new LTV/new unhealthy LTV after withdrawal {}/{}",
                     new_ltv.to_display(),
                     new_unhealthy_ltv.to_display()
@@ -3181,7 +4425,7 @@ pub mod utils {
 
        
         if new_total_deposited_mv == 0 && debt_value > 0 {
-            msg!(
+            xmsg!(
                 "Obligation is in a state where liabilities are bigger than the assets of the user debt mv: {}, deposited mv: {}",
                 debt_value.to_display(),
                 new_total_deposited_mv.to_display()
@@ -3210,10 +4454,11 @@ pub mod utils {
         amount: Fraction,
         obligation: &Obligation,
         reserve: &Reserve,
-        liquidity_asset_mv: Fraction,
+        liquidity_index: usize,
         min_accepted_net_value: Fraction,
     ) -> Result<()> {
         let asset_mv = calculate_market_value_from_liquidity_amount(reserve, amount);
+        let liquidity = &obligation.borrows[liquidity_index];
 
         let new_total_bf_debt_mv =
             Fraction::from_bits(obligation.borrow_factor_adjusted_debt_value_sf)
@@ -3221,20 +4466,27 @@ pub mod utils {
                     * reserve.borrow_factor_f(obligation.elevation_group != ELEVATION_GROUP_NONE);
         let new_total_no_bf_debt_mv =
             Fraction::from_bits(obligation.borrowed_assets_market_value_sf) + asset_mv;
-        let new_liquidity_asset_mv = liquidity_asset_mv + asset_mv;
 
-        if new_liquidity_asset_mv > 0 && new_liquidity_asset_mv < min_accepted_net_value {
-            msg!(
+       
+        let new_liquidity_asset_mv =
+            calculate_obligation_liquidity_market_value(reserve, liquidity);
+        if new_liquidity_asset_mv.is_zero() || new_liquidity_asset_mv < min_accepted_net_value {
+            xmsg!(
                 "Obligation new borrowed value after borrow {} for {}",
                 new_liquidity_asset_mv.to_display(),
                 reserve.token_symbol()
             );
             return err!(LendingError::NetValueRemainingTooSmall);
         }
-        let new_ltv = new_total_bf_debt_mv / Fraction::from_bits(obligation.deposited_value_sf);
 
+        let deposited_value = obligation.deposited_value();
+        if deposited_value.is_zero() {
+            return err!(LendingError::ObligationDepositsZero);
+        }
+
+        let new_ltv = new_total_bf_debt_mv / deposited_value;
         if new_ltv > obligation.unhealthy_loan_to_value() {
-            msg!(
+            xmsg!(
                 "Obligation new LTV/new unhealthy LTV after borrow {:.2}/{:.2} of {}",
                 new_ltv.to_display(),
                 obligation.unhealthy_loan_to_value().to_display(),
@@ -3243,8 +4495,8 @@ pub mod utils {
             return err!(LendingError::WorseLtvThanUnhealthyLtv);
         }
 
-        if new_total_no_bf_debt_mv >= Fraction::from_bits(obligation.deposited_value_sf) {
-            msg!(
+        if new_total_no_bf_debt_mv >= deposited_value {
+            xmsg!(
                 "Obligation can't have more liabilities than assets after borrow {} of {}",
                 new_total_no_bf_debt_mv.to_display(),
                 reserve.token_symbol()
@@ -3259,10 +4511,11 @@ pub mod utils {
         amount: Fraction,
         obligation: &Obligation,
         reserve: &Reserve,
-        liquidity_asset_mv: Fraction,
+        liquidity_index: usize,
         min_accepted_net_value: Fraction,
     ) -> Result<()> {
         let asset_mv = calculate_market_value_from_liquidity_amount(reserve, amount);
+        let liquidity = &obligation.borrows[liquidity_index];
        
         let new_total_bf_debt_mv =
             Fraction::from_bits(obligation.borrow_factor_adjusted_debt_value_sf)
@@ -3271,11 +4524,11 @@ pub mod utils {
         let total_deposited_mv = Fraction::from_bits(obligation.deposited_value_sf);
 
        
-        if liquidity_asset_mv != 0 {
-            let new_liquidity_asset_mv = liquidity_asset_mv - asset_mv;
-
-            if new_liquidity_asset_mv > 0 && new_liquidity_asset_mv < min_accepted_net_value {
-                msg!(
+        if liquidity.borrowed_amount_sf > 0 {
+            let new_liquidity_asset_mv =
+                calculate_obligation_liquidity_market_value(reserve, liquidity);
+            if new_liquidity_asset_mv.is_zero() || new_liquidity_asset_mv < min_accepted_net_value {
+                xmsg!(
                     "Obligation new borrowed value after repay {} for {}",
                     new_liquidity_asset_mv.to_display(),
                     reserve.token_symbol()
@@ -3289,7 +4542,7 @@ pub mod utils {
 
            
             if new_ltv > obligation.loan_to_value() {
-                msg!(
+                xmsg!(
                     "Obligation new LTV/new unhealthy LTV after repay {:.2}/{:.2} of {}",
                     new_ltv.to_display(),
                     obligation.unhealthy_loan_to_value().to_display(),
@@ -3356,18 +4609,18 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
         {
-            msg!(
+            xmsg!(
             "Obligation is stale and must be refreshed in the current slot, price status: {:08b}",
             obligation.last_update.get_price_status().0
         );
             return err!(LendingError::ObligationStale);
         }
         if obligation.is_active_deposits_empty() {
-            msg!("Obligation has no deposits to borrow against");
+            xmsg!("Obligation has no deposits to borrow against");
             return err!(LendingError::ObligationDepositsEmpty);
         }
         if obligation.deposited_value_sf == 0 {
-            msg!("Obligation deposits have zero value");
+            xmsg!("Obligation deposits have zero value");
             return err!(LendingError::ObligationDepositsZero);
         }
 
@@ -3382,7 +4635,7 @@ pub mod utils {
         slot: Slot,
     ) -> Result<()> {
         if liquidity_amount == 0 {
-            msg!("Liquidity amount provided cannot be zero");
+            xmsg!("Liquidity amount provided cannot be zero");
             return err!(LendingError::InvalidAmount);
         }
 
@@ -3390,7 +4643,7 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::LIQUIDATION_CHECKS)?
         {
-            msg!(
+            xmsg!(
                 "Repay reserve is stale and must be refreshed in the current slot, price status: {:08b}",
                 repay_reserve.last_update.get_price_status().0
             );
@@ -3401,7 +4654,7 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::LIQUIDATION_CHECKS)?
         {
-            msg!(
+            xmsg!(
                 "Withdraw reserve is stale and must be refreshed in the current slot, price status: {:08b}",
                 withdraw_reserve.last_update.get_price_status().0
             );
@@ -3412,7 +4665,7 @@ pub mod utils {
             .last_update
             .is_stale(slot, PriceStatusFlags::LIQUIDATION_CHECKS)?
         {
-            msg!(
+            xmsg!(
             "Obligation is stale and must be refreshed in the current slot, price status: {:08b}",
             obligation.last_update.get_price_status().0
         );
@@ -3420,14 +4673,54 @@ pub mod utils {
         }
 
         if obligation.deposited_value_sf == 0 {
-            msg!("Obligation deposited value is zero");
+            xmsg!("Obligation deposited value is zero");
             return err!(LendingError::ObligationDepositsZero);
         }
         if obligation.borrow_factor_adjusted_debt_value_sf == 0 {
-            msg!("Obligation borrowed value is zero");
+            xmsg!("Obligation borrowed value is zero");
             return err!(LendingError::ObligationBorrowsZero);
         }
 
+        Ok(())
+    }
+
+
+    pub fn assert_order_execution_inputs_fresh(
+        collateral_reserve: &Reserve,
+        debt_reserve: &Reserve,
+        obligation: &Obligation,
+        slot: Slot,
+    ) -> Result<()> {
+        if collateral_reserve
+            .last_update
+            .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
+        {
+            xmsg!(
+                "Collateral reserve is stale and must be refreshed in the current slot, price status: {:08b}",
+                collateral_reserve.last_update.get_price_status().0
+            );
+            return err!(LendingError::ReserveStale);
+        }
+        if debt_reserve
+            .last_update
+            .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
+        {
+            xmsg!(
+                "Debt reserve is stale and must be refreshed in the current slot, price status: {:08b}",
+                debt_reserve.last_update.get_price_status().0
+            );
+            return err!(LendingError::ReserveStale);
+        }
+        if obligation
+            .last_update
+            .is_stale(slot, PriceStatusFlags::ALL_CHECKS)?
+        {
+            xmsg!(
+                "Obligation is stale and must be refreshed in the current slot, price status: {:08b}",
+                obligation.last_update.get_price_status().0
+            );
+            return err!(LendingError::ObligationStale);
+        }
         Ok(())
     }
 
@@ -3491,7 +4784,12 @@ pub mod utils {
             | UpdateConfigMode::UpdateMinDeleveragingBonusBps
             | UpdateConfigMode::UpdateDebtMaturityTimestamp
             | UpdateConfigMode::UpdateDebtTermSeconds
-            | UpdateConfigMode::UpdateProposerAuthorityLock => false,
+            | UpdateConfigMode::UpdateReserveEmergencyMode
+            | UpdateConfigMode::UpdateProposerAuthorityLock
+            | UpdateConfigMode::UpdateEarlyRepayRemainingInterestPct
+            | UpdateConfigMode::UpdateRewardsAmountPerAccrualUnit
+            | UpdateConfigMode::UpdateReservePermissionedOps
+            | UpdateConfigMode::UpdateInterestRateBasis => false,
         }
     }
 
@@ -3508,6 +4806,22 @@ pub mod utils {
                
                 true
             }
+            UpdateConfigMode::UpdateReserveEmergencyMode if borsh_deserialize::<u8>(value) == 1 => {
+               
+                true
+            }
+            UpdateConfigMode::UpdateDisableUsageAsCollateralOutsideEmode
+                if borsh_deserialize::<u8>(value) == 1 =>
+            {
+               
+                true
+            }
+            UpdateConfigMode::UpdateDepositLimit if borsh_deserialize::<u64>(value) == 0 => {
+               
+                true
+            }
+           
+            UpdateConfigMode::UpdateLoanToValuePct if borsh_deserialize::<u8>(value) == 0 => true,
            
             _ => false,
         }
@@ -3560,6 +4874,22 @@ pub mod utils {
         }
     }
 
+
+
+
+
+
+
+    pub fn is_allowed_signer_to_clone_reserve_config(
+        signer: Pubkey,
+        lending_market: &LendingMarket,
+        reserve: &Reserve,
+    ) -> bool {
+        signer == lending_market.lending_market_owner
+            || (reserve.config.proposer_authority_locked == false as u8
+                && signer == lending_market.proposer_authority)
+    }
+
     pub fn allowed_signer_update_reserve_config(
         mode: UpdateConfigMode,
         lending_market_owner: Pubkey,
@@ -3595,82 +4925,86 @@ pub mod utils {
        
        
         if ReserveStatus::try_from_primitive(config.status).is_err() {
-            msg!("Invalid reserve status");
+            xmsg!("Invalid reserve status");
             return err!(LendingError::InvalidConfig);
         }
         if config.loan_to_value_pct >= 100 {
-            msg!("Loan to value ratio must be in range [0, 100)");
+            xmsg!("Loan to value ratio must be in range [0, 100)");
             return err!(LendingError::InvalidConfig);
         }
         if config.max_liquidation_bonus_bps > FULL_BPS {
-            msg!("Liquidation bonus must be in range [0, 100]");
+            xmsg!("Liquidation bonus must be in range [0, 100]");
             return err!(LendingError::InvalidConfig);
         }
         if config.liquidation_threshold_pct < config.loan_to_value_pct
             || config.liquidation_threshold_pct > 100
         {
-            msg!("Liquidation threshold must be in range [LTV, 100]");
+            xmsg!("Liquidation threshold must be in range [LTV, 100]");
             return err!(LendingError::InvalidConfig);
         }
         if u128::from(config.fees.origination_fee_sf) >= FRACTION_ONE_SCALED {
-            msg!("Origination fee must be in range [0, 100%)");
+            xmsg!("Origination fee must be in range [0, 100%)");
             return err!(LendingError::InvalidConfig);
         }
         if config.protocol_liquidation_fee_pct > 100 {
-            msg!("Protocol liquidation fee must be in range [0, 100]");
+            xmsg!("Protocol liquidation fee must be in range [0, 100]");
             return err!(LendingError::InvalidConfig);
         }
         if config.protocol_order_execution_fee_pct > 100 {
-            msg!("Protocol order execution fee must be in range [0, 100]");
+            xmsg!("Protocol order execution fee must be in range [0, 100]");
             return err!(LendingError::InvalidConfig);
         }
         if config.protocol_take_rate_pct > 100 {
-            msg!("Protocol take rate must be in range [0, 100]");
+            xmsg!("Protocol take rate must be in range [0, 100]");
             return err!(LendingError::InvalidConfig);
         }
         if !config.token_info.is_valid() {
-            msg!("Invalid reserve token info");
+            xmsg!("Invalid reserve token info");
             return err!(LendingError::InvalidOracleConfig);
         }
         if !config.token_info.is_twap_config_valid() {
-            msg!("Invalid reserve token twap config");
+            xmsg!("Invalid reserve token twap config");
             return err!(LendingError::InvalidTwapConfig);
         }
 
         if config.bad_debt_liquidation_bonus_bps >= 100 {
-            msg!("Invalid bad debt liquidation bonus, cannot be more than 1%");
+            xmsg!("Invalid bad debt liquidation bonus, cannot be more than 1%");
             return err!(LendingError::InvalidConfig);
         }
         if config.min_liquidation_bonus_bps > config.max_liquidation_bonus_bps {
-            msg!("Invalid min liquidation bonus");
+            xmsg!("Invalid min liquidation bonus");
             return err!(LendingError::InvalidConfig);
         }
         if config.min_deleveraging_bonus_bps > config.max_liquidation_bonus_bps {
-            msg!("Invalid min deleveraging bonus");
+            xmsg!("Invalid min deleveraging bonus");
             return err!(LendingError::InvalidConfig);
         }
         if config.borrow_factor_pct < 100 {
-            msg!("Invalid borrow factor, it must be greater or equal to 100");
+            xmsg!("Invalid borrow factor, it must be greater or equal to 100");
             return err!(LendingError::InvalidConfig);
         }
         if config.is_autodeleverage_enabled() {
             if config.deleveraging_margin_call_period_secs == 0 {
-                msg!("Invalid deleveraging_margin_call_period_secs, must be greater than 0 when autodeleverage_enabled");
+                xmsg!("Invalid deleveraging_margin_call_period_secs, must be greater than 0 when autodeleverage_enabled");
                 return err!(LendingError::InvalidConfig);
             }
             if config.deleveraging_threshold_decrease_bps_per_day == 0 {
-                msg!("Invalid deleveraging_threshold_decrease_bps_per_day, must be greater than 0 when autodeleverage_enabled");
+                xmsg!("Invalid deleveraging_threshold_decrease_bps_per_day, must be greater than 0 when autodeleverage_enabled");
                 return err!(LendingError::InvalidConfig);
             }
             if config.deleveraging_bonus_increase_bps_per_day == 0 {
-                msg!("Invalid deleveraging_bonus_increase_bps_per_day, must be greater than 0 when autodeleverage_enabled");
+                xmsg!("Invalid deleveraging_bonus_increase_bps_per_day, must be greater than 0 when autodeleverage_enabled");
                 return err!(LendingError::InvalidConfig);
             }
+        }
+        if config.early_repay_remaining_interest_pct > 100 {
+            xmsg!("Early repay penalty remaining interest pct must be in range [0, 100]");
+            return err!(LendingError::InvalidConfig);
         }
         if config.borrow_limit_outside_elevation_group != u64::MAX
             && config.borrow_limit < config.borrow_limit_outside_elevation_group
         {
-            msg!("Invalid 'borrow limit', must be at least equal to 'borrow limit outside elevation group' when enabled");
+            xmsg!("Invalid 'borrow limit', must be at least equal to 'borrow limit outside elevation group' when enabled");
             return err!(LendingError::InvalidConfig);
         }
 
@@ -3679,41 +5013,41 @@ pub mod utils {
 
             if let Some(elevation_group) = get_elevation_group(elevation_group_id, market)? {
                 if elevation_group.debt_reserve == Pubkey::default() {
-                    msg!("Invalid elevation group debt reserve");
+                    xmsg!("Invalid elevation group debt reserve");
                     return err!(LendingError::InvalidConfig);
                 }
 
                 if elevation_group.debt_reserve != reserve_address {
                     if elevation_group.max_liquidation_bonus_bps > config.max_liquidation_bonus_bps
                     {
-                        msg!("Invalid max liquidation bonus in elevation group {elevation_group_id}, elevation group's liquidation bonus must be less than the config's",);
+                        xmsg!("Invalid max liquidation bonus in elevation group {elevation_group_id}, elevation group's liquidation bonus must be less than the config's",);
                         return err!(LendingError::InvalidConfig);
                     }
 
                     if elevation_group.liquidation_threshold_pct < config.liquidation_threshold_pct
                     {
-                        msg!("Invalid liquidation threshold in elevation group {elevation_group_id}, elevation id liquidation threshold must be greater than the config's",);
+                        xmsg!("Invalid liquidation threshold in elevation group {elevation_group_id}, elevation id liquidation threshold must be greater than the config's",);
                         return err!(LendingError::InvalidConfig);
                     }
 
                     if elevation_group.ltv_pct < config.loan_to_value_pct {
-                        msg!("Invalid ltv ratio in elevation group {elevation_group_id}, cannot be bigger than the reserve's ltv ratio",);
+                        xmsg!("Invalid ltv ratio in elevation group {elevation_group_id}, cannot be bigger than the reserve's ltv ratio",);
                         return err!(LendingError::InvalidConfig);
                     }
 
                     if elevation_group.ltv_pct > elevation_group.liquidation_threshold_pct {
-                        msg!("Invalid ltv ratio in elevation group {elevation_group_id}, cannot be bigger than the liquidation threshold",);
+                        xmsg!("Invalid ltv ratio in elevation group {elevation_group_id}, cannot be bigger than the liquidation threshold",);
                         return err!(LendingError::InvalidConfig);
                     }
 
                     if elevation_group.liquidation_threshold_pct > 100 {
-                        msg!("Invalid liquidation threshold in elevation group {elevation_group_id}, must be less than 100%",);
+                        xmsg!("Invalid liquidation threshold in elevation group {elevation_group_id}, must be less than 100%",);
                         return err!(LendingError::InvalidConfig);
                     }
                 }
 
                 if elevation_group.max_reserves_as_collateral == 0 {
-                    msg!("Invalid elevation group max collateral reserves");
+                    xmsg!("Invalid elevation group max collateral reserves");
                     return err!(LendingError::InvalidConfig);
                 }
             }
@@ -3721,11 +5055,77 @@ pub mod utils {
         }
 
         if config.utilization_limit_block_borrowing_above_pct > 100 {
-            msg!("Utilization limit to block borrows above cannot be bigger than 100%");
+            xmsg!("Utilization limit to block borrows above cannot be bigger than 100%");
             return err!(LendingError::InvalidConfig);
         }
 
+       
+       
+       
+        if config.rewards_amount_per_accrual_unit > 0 && !market.is_reserve_rewards_enabled() {
+            xmsg!(
+                "WARNING: rewards_amount_per_accrual_unit={} is set but the market has reserve rewards \
+                 disabled (reserve_rewards_max_apr_bps == 0); RPS will be ignored on refresh \
+                 until rewards are enabled at the market level",
+                config.rewards_amount_per_accrual_unit,
+            );
+        }
+
         config.borrow_rate_curve.validate()?;
+        Ok(())
+    }
+
+
+    pub fn check_not_set_in_the_past(subject_timestamp: u64, clock: &Clock) -> Result<()> {
+        let timestamp = u64::try_from(clock.unix_timestamp).unwrap();
+        if subject_timestamp != 0 && subject_timestamp < timestamp {
+            xmsg!(
+                "Timestamp must not be set in the past; got {} < current timestamp {}",
+                subject_timestamp,
+                timestamp
+            );
+            return err!(LendingError::InvalidConfig);
+        }
+        Ok(())
+    }
+
+
+
+
+
+
+    pub fn check_enabled_rollover_config_integrity(
+        market: &LendingMarket,
+        config: &FixedTermBorrowRolloverConfig,
+    ) -> Result<()> {
+        let any_enabled =
+            config.is_auto_rollover_enabled() || config.is_migration_to_fixed_enabled();
+        if any_enabled && !market.is_obligation_borrow_rollover_configuration_enabled() {
+            return err!(LendingError::BorrowRolloverConfigurationDisabled);
+        }
+
+       
+        if any_enabled && config.max_borrow_rate_bps == 0 {
+            xmsg!("max_borrow_rate_bps must be set when rollover/migration is enabled");
+            return err!(LendingError::InvalidConfig);
+        }
+
+       
+       
+       
+        if config.is_migration_to_fixed_enabled() && config.min_debt_term_seconds == 0 {
+            xmsg!("min_debt_term_seconds must be set when migration to fixed-term is enabled (0 means open-term only)");
+            return err!(LendingError::InvalidConfig);
+        }
+
+       
+        if config.is_auto_rollover_enabled()
+            && config.min_debt_term_seconds == 0
+            && config.fixed_term_rollover_window_duration_days != 0
+        {
+            xmsg!("fixed_term_rollover_window_duration_days must not be set when min_debt_term_seconds is 0 (open-term only)");
+            return err!(LendingError::InvalidConfig);
+        }
         Ok(())
     }
 }
